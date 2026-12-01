@@ -19,12 +19,16 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <chrono>
 #include <future>
 #include <memory>
 #include <string>
 #include <thread>
 
+#include "butil/files/scoped_file.h"
 #include "client/fuse/upgrade/handover_channel.h"
+#include "glog/logging.h"
 
 #define FUSE_USE_VERSION 317
 #include "fuse_lowlevel.h"  // struct fuse_buf
@@ -62,6 +66,15 @@ class HandoverServerTest : public ::testing::Test {
         socket_path_, [this]() { return pipefd_[0]; }, &init_buf_);
   }
 
+  int Connect(butil::ScopedFD* comm) {
+    char buf[128];
+    size_t size;
+    int comm_fd = -1;
+    int fd = GetFuseFd(socket_path_.c_str(), buf, sizeof(buf), &size, &comm_fd);
+    comm->reset(comm_fd);
+    return fd;
+  }
+
   std::string socket_path_;
   int pipefd_[2];
   std::string init_data_;
@@ -91,6 +104,95 @@ TEST_F(HandoverServerTest, TakeoverDeliversFdAndInit) {
   close(fuse_fd);
   if (comm_fd >= 0) close(comm_fd);
   server->Stop();
+}
+
+TEST_F(HandoverServerTest, OnHandoverReadyFiresAfterSendFd) {
+  std::promise<void> received;
+  std::promise<void> ready;
+  auto server = MakeServer();
+  server->SetOnHandoverReady([&]() {
+    // A callback issued before SendFd would prevent Connect from returning.
+    EXPECT_EQ(received.get_future().wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    ready.set_value();
+  });
+  server->Start();
+
+  butil::ScopedFD comm;
+  butil::ScopedFD fd(Connect(&comm));
+  ASSERT_GT(fd.get(), 2);
+  received.set_value();
+  EXPECT_EQ(ready.get_future().wait_for(std::chrono::seconds(2)),
+            std::future_status::ready);
+}
+
+TEST_F(HandoverServerTest, CloseClientFdDoesNotCloseNewerConnection) {
+  auto server = MakeServer();
+  server->Start();
+
+  butil::ScopedFD comm1;
+  butil::ScopedFD fd1(Connect(&comm1));
+  ASSERT_GT(fd1.get(), 2);
+  comm1.reset();
+
+  // Pause the old waiter at its error log, just before it closes its fd.
+  // WaitTillSent runs outside glog's message lock, so AcceptLoop can proceed.
+  struct FailedPrepareSink : google::LogSink {
+    void WaitTillSent() override {
+      if (std::this_thread::get_id() != waiter) return;
+      if (triggered.exchange(true)) return;
+      failed.set_value();
+      EXPECT_EQ(replaced.get_future().wait_for(std::chrono::seconds(3)),
+                std::future_status::ready);
+    }
+
+    std::thread::id waiter;
+    std::atomic<bool> triggered{false};
+    std::promise<void> failed;
+    std::promise<void> replaced;
+  } sink;
+
+  auto old_prepare = std::async(std::launch::async, [&]() {
+    sink.waiter = std::this_thread::get_id();
+    google::AddLogSink(&sink);
+    bool prepared = server->WaitHandoverPrepare();
+    google::RemoveLogSink(&sink);
+    return prepared;
+  });
+  ASSERT_EQ(sink.failed.get_future().wait_for(std::chrono::seconds(3)),
+            std::future_status::ready);
+
+  butil::ScopedFD comm2;
+  butil::ScopedFD fd2(Connect(&comm2));
+  sink.replaced.set_value();
+  ASSERT_GT(fd2.get(), 2);
+  ASSERT_FALSE(old_prepare.get());
+
+  ASSERT_TRUE(SendHandoverMessage(comm2.get(), HandoverMessage::kPrepare));
+  ASSERT_TRUE(server->WaitHandoverPrepare());
+  ASSERT_TRUE(server->NotifyReadyToExit());
+  HandoverMessage reply;
+  ASSERT_TRUE(RecvHandoverMessage(comm2.get(), &reply));
+  EXPECT_EQ(reply, HandoverMessage::kReadyToExit);
+}
+
+TEST_F(HandoverServerTest, StopInterruptsPartialPrepare) {
+  auto server = MakeServer();
+  server->Start();
+  butil::ScopedFD comm;
+  butil::ScopedFD fd(Connect(&comm));
+  ASSERT_GT(fd.get(), 2);
+  ASSERT_TRUE(SendAll(comm.get(), "D", 1));
+
+  auto prepare = std::async(std::launch::async,
+                            [&]() { return server->WaitHandoverPrepare(); });
+  EXPECT_EQ(prepare.wait_for(std::chrono::milliseconds(50)),
+            std::future_status::timeout);
+  server->Stop();
+  EXPECT_EQ(prepare.wait_for(std::chrono::seconds(1)),
+            std::future_status::ready);
+  comm.reset();
+  EXPECT_FALSE(prepare.get());
 }
 
 // A second connector while the first handover is still live (fail-closed):

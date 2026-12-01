@@ -149,24 +149,15 @@ bool HandoverController::WaitForRequest() {
 
 void HandoverController::Run() {
   while (WaitForRequest()) {
-    // SIGHUP only wakes us; the real trigger is a kPrepare message from the new
-    // process on a live UDS connection. peer_->WaitHandoverPrepare() returns
-    // false for a stray SIGHUP (no connection, or a dead/silent peer), in which
-    // case we
-    // must NOT drain and tear down the VFS -- there would be no peer to hand
-    // off to and no way to resume past the checkpoint. Stay serving instead.
+    // The UDS callback wakes us after fd transfer. Only a valid kPrepare
+    // authorizes draining the session.
     if (!peer_->WaitHandoverPrepare()) {
-      LOG(ERROR) << "hot-upgrade: SIGHUP without a valid handover request; "
-                    "ignoring and keep serving";
+      LOG(ERROR) << "hot-upgrade: invalid handover request, keep serving";
       continue;
     }
 
-    // Do NOT pause IO (drain) if there is nothing to commit yet. The checkpoint
-    // is registered by FuseOpInit during Serve(); a SIGHUP between arming this
-    // controller and that registration -- or after ClientSession::Start()
-    // failed and it is never registered -- would otherwise drain a full round
-    // only to abort.
-    // Tell the new to back off and keep serving without ever pausing.
+    // Reject an early request before pausing I/O if FuseOpInit has not
+    // registered the checkpoint.
     bool has_checkpoint;
     {
       std::lock_guard<std::mutex> lock(checkpoint_mutex_);
@@ -175,16 +166,11 @@ void HandoverController::Run() {
 
     if (!has_checkpoint) {
       LOG(ERROR) << "hot-upgrade: handover checkpoint not registered yet; "
-                    "ignoring SIGHUP, keep serving";
+                    "rejecting request, keep serving";
       peer_->NotifyHandoverAbort();
       continue;
     }
 
-    // Mark kFuseUpgradeOld here, in this normal worker thread -- NOT in the
-    // SIGHUP handler. UpdateFuseState takes a mutex and is not
-    // async-signal-safe; running it from the handler risks a self-deadlock if
-    // the interrupted thread already holds that mutex. AbortHandover() reverts
-    // it on failure.
     UpgradeStateStore::GetInstance().UpdateFuseState(
         FuseUpgradeState::kFuseUpgradeOld);
     LOG(INFO) << "hot-upgrade: handover requested by new process, new_pid: "

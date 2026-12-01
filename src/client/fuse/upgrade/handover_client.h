@@ -27,7 +27,7 @@ namespace fuse {
 
 // New-side handover initiator: connects to the old dingo-client's UDS endpoint,
 // receives the live /dev/fuse fd + saved INIT message, runs the new half of the
-// handshake (kPrepare -> SIGHUP -> wait kReadyToExit). The counterpart of
+// handshake (kPrepare -> wait kReadyToExit). The counterpart of
 // HandoverServer.
 class HandoverClient {
  public:
@@ -49,7 +49,7 @@ class HandoverClient {
                     int* comm_fd);
 
   // Run the new half of the handshake on the open UDS connection: announce
-  // kPrepare, SIGHUP the old, then wait for kReadyToExit. Returns false on any
+  // kPrepare, then wait for kReadyToExit. Returns false on any
   // failure or a kNack (old rejected and kept serving).
   bool Handshake(int comm_fd, int old_pid);
 };

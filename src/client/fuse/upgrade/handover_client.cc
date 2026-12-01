@@ -79,18 +79,8 @@ int HandoverClient::ReceiveFuseFd(const std::string& comm_path,
 }
 
 bool HandoverClient::Handshake(int comm_fd, int old_pid) {
-  // Announce the handover on the live UDS connection, then wake the old
-  // process. The old drains only after reading this kPrepare, so a stray SIGHUP
-  // (or a stale connection) never triggers a drain. Send before the signal so
-  // the message is already buffered when the old process reads it.
   if (!SendHandoverMessage(comm_fd, HandoverMessage::kPrepare)) {
     LOG(ERROR) << "hot-upgrade: send kPrepare to old failed, old_pid: "
-               << old_pid << ", error: " << std::strerror(errno);
-    return false;
-  }
-
-  if (kill(old_pid, SIGHUP) != 0) {
-    LOG(ERROR) << "hot-upgrade: send SIGHUP to old process failed, pid: "
                << old_pid << ", error: " << std::strerror(errno);
     return false;
   }
@@ -136,7 +126,10 @@ int HandoverClient::TakeOver(const std::string& mountpoint,
   UpgradeStateStore::GetInstance().SetOldFusePid(pid);
 
   const std::string comm_path = GetFdCommFileName(stats_file);
-  CHECK(!comm_path.empty());
+  if (comm_path.empty()) {
+    LOG(ERROR) << "hot-upgrade: missing fd_comm_path in " << stats_file;
+    return -1;
+  }
   LOG(INFO) << "hot-upgrade: old process handover socket, comm_path="
             << comm_path;
 

@@ -22,6 +22,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -47,6 +48,11 @@ HandoverServer::HandoverServer(std::string socket_path,
 HandoverServer::~HandoverServer() {
   Stop();
   CloseClientFd();
+}
+
+void HandoverServer::SetOnHandoverReady(
+    std::function<void()> on_handover_ready) {
+  on_handover_ready_ = std::move(on_handover_ready);
 }
 
 void HandoverServer::Start() {
@@ -131,7 +137,7 @@ void HandoverServer::Stop() {
   running_.store(false);
 }
 
-void HandoverServer::SetClientFd(int fd, pid_t pid) {
+uint64_t HandoverServer::SetClientFd(int fd, pid_t pid) {
   // Stores the handover connection, closing any previous one. AcceptLoop
   // rejects a concurrent connector while a LIVE handover is in flight (see
   // IsHandoverInFlight), so any previous fd reached here is only ever a STALE
@@ -143,6 +149,7 @@ void HandoverServer::SetClientFd(int fd, pid_t pid) {
   }
   client_fd_ = fd;
   client_pid_ = pid;
+  return ++client_gen_;
 }
 
 pid_t HandoverServer::PeerPid() {
@@ -180,67 +187,64 @@ bool HandoverServer::IsHandoverInFlight() {
   return (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) == 0;
 }
 
-void HandoverServer::CloseClientFd() {
+void HandoverServer::CloseClientFd(uint64_t expected_gen) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (client_fd_ >= 0) {
+  if (client_fd_ >= 0 && (expected_gen == 0 || client_gen_ == expected_gen)) {
     close(client_fd_);
     client_fd_ = -1;
+    client_pid_ = -1;
   }
-  client_pid_ = -1;
 }
 
 bool HandoverServer::WaitHandoverPrepare() {
+  if (stop_.load()) return false;
+
   int fd = -1;
+  uint64_t gen;
   pid_t new_pid = -1;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     fd = client_fd_;
+    gen = client_gen_;
     new_pid = client_pid_;
   }
   if (fd < 0) {
-    LOG(ERROR) << "hot-upgrade: SIGHUP with no handover connection; ignoring";
+    LOG(ERROR) << "hot-upgrade: no connection for handover prepare";
     return false;
   }
 
-  // The new process sends kPrepare over the UDS before raising SIGHUP, so it is
-  // already buffered here. poll() bounds the wait so a dead/closed peer
-  // (POLLHUP -> recv EOF) or an alive-but-silent peer (timeout) cannot drive a
-  // drain off a stray SIGHUP. poll does not change the fd's blocking mode.
+  // A stream peer may send only part of kPrepare. Keep every read within
+  // the same deadline and check for shutdown between poll slices.
   constexpr int kPrepareTimeoutMs = 5000;
-  struct pollfd pfd;
-  pfd.fd = fd;
-  pfd.events = POLLIN;
-  pfd.revents = 0;
-
   const auto deadline = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(kPrepareTimeoutMs);
-  int poll_ret = 0;
-  do {
+  struct pollfd pfd = {fd, POLLIN, 0};
+  uint32_t raw = 0;
+  size_t received = 0;
+  while (received < sizeof(raw)) {
+    if (stop_.load()) return false;
     const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      poll_ret = 0;
-      break;
-    }
-    auto remaining_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
-            .count();
-    poll_ret = poll(&pfd, 1, static_cast<int>(remaining_ms));
-  } while (poll_ret < 0 && errno == EINTR);
+    if (now >= deadline) break;
+    const auto remaining_ms =
+        std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
+    int poll_ret = poll(&pfd, 1, std::min<int64_t>(remaining_ms, 200));
+    if (poll_ret == 0 || (poll_ret < 0 && errno == EINTR)) continue;
+    if (poll_ret < 0) break;
 
-  if (poll_ret <= 0) {
-    LOG(ERROR) << "hot-upgrade: no kPrepare from peer (silent/timeout); "
-                  "ignoring SIGHUP, keep serving, new_pid: "
-               << new_pid;
-    CloseClientFd();
-    return false;
+    ssize_t n = recv(fd, reinterpret_cast<char*>(&raw) + received,
+                     sizeof(raw) - received, MSG_DONTWAIT);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+      continue;
+    }
+    if (n <= 0) break;
+    received += n;
   }
 
-  HandoverMessage msg;
-  if (!RecvHandoverMessage(fd, &msg) || msg != HandoverMessage::kPrepare) {
-    LOG(ERROR) << "hot-upgrade: invalid handover prepare; ignoring SIGHUP, "
-                  "new_pid: "
+  if (received != sizeof(raw) ||
+      static_cast<HandoverMessage>(raw) != HandoverMessage::kPrepare) {
+    LOG(ERROR) << "hot-upgrade: missing or invalid handover prepare, new_pid: "
                << new_pid;
-    CloseClientFd();
+    CloseClientFd(gen);
     return false;
   }
   return true;
@@ -255,10 +259,12 @@ bool HandoverServer::NotifyReadyToExit() {
   committed_.store(true);
 
   int fd = -1;
+  uint64_t gen;
   pid_t new_pid = -1;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     fd = client_fd_;
+    gen = client_gen_;
     new_pid = client_pid_;
   }
 
@@ -278,16 +284,18 @@ bool HandoverServer::NotifyReadyToExit() {
 
   LOG(INFO) << "hot-upgrade: READY_TO_EXIT sent to new process, new_pid: "
             << new_pid;
-  CloseClientFd();
+  CloseClientFd(gen);
   return true;
 }
 
 void HandoverServer::NotifyHandoverAbort() {
   int fd = -1;
+  uint64_t gen;
   pid_t new_pid = -1;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     fd = client_fd_;
+    gen = client_gen_;
     new_pid = client_pid_;
   }
   if (fd >= 0) {
@@ -298,7 +306,7 @@ void HandoverServer::NotifyHandoverAbort() {
       LOG(ERROR) << "hot-upgrade: send kNack to new process failed, new_pid: "
                  << new_pid << ", error: " << std::strerror(errno);
     }
-    CloseClientFd();
+    CloseClientFd(gen);
   }
 }
 
@@ -387,21 +395,18 @@ void HandoverServer::AcceptLoop() {
       continue;
     }
 
-    // Store the connection BEFORE sending the fd. Once the new receives the fd
-    // it can race a kPrepare + SIGHUP straight back, and the controller's
-    // WaitHandoverPrepare() must already see client_fd_; otherwise it reads -1
-    // and spuriously rejects the handover. On send failure, clear it.
-    SetClientFd(client_fd, new_pid);
+    const uint64_t gen = SetClientFd(client_fd, new_pid);
     int fuse_fd = get_dev_fd_();
     int ret = SendFd(client_fd, fuse_fd, init_msg_->mem, init_msg_->size);
     if (ret == -1) {
       LOG(ERROR) << "hot-upgrade: send fuse fd to new process failed, new_pid: "
                  << new_pid << ", client_fd: " << client_fd;
-      CloseClientFd();
+      CloseClientFd(gen);
     } else {
       LOG(INFO) << "hot-upgrade: fuse fd sent to new process, new_pid: "
                 << new_pid << ", fuse_fd: " << fuse_fd
                 << ", data size: " << init_msg_->size;
+      if (on_handover_ready_) on_handover_ready_();
     }
   }
 }
