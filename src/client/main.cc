@@ -17,12 +17,10 @@
 #include <glog/logging.h>
 #include <unistd.h>
 
-#include <atomic>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
-#include <thread>
 
 #include "client/fuse/fs_context.h"
 #include "client/fuse/fuse_server.h"
@@ -60,34 +58,6 @@ static void HandleCrashSignal(int sig) {
   raise(sig);
 }
 
-static void BlockGracefulSignals(sigset_t* set) {
-  sigemptyset(set);
-  sigaddset(set, SIGHUP);
-
-  // Block SIGHUP in the process before worker threads are created. The signal
-  // thread below consumes it synchronously with sigwait(), so the handover path
-  // runs in a normal thread context instead of an async signal handler.
-  CHECK_EQ(pthread_sigmask(SIG_BLOCK, set, nullptr), 0);
-}
-
-static std::thread StartGracefulSignalThread(const sigset_t& set,
-                                             std::atomic<bool>* stopped) {
-  return std::thread([set, stopped]() {
-    while (!stopped->load()) {
-      int sig = 0;
-      // sigwait only fails with EINVAL (an invalid signal in the set), a
-      // programming error here; fail loudly rather than spinning on a tight
-      // retry loop that would peg a CPU and flood the log.
-      CHECK_EQ(sigwait(&set, &sig), 0) << "sigwait failed";
-      if (stopped->load()) break;
-
-      if (sig == SIGHUP && fuse_server != nullptr) {
-        fuse_server->TriggerHandover();
-      }
-    }
-  });
-}
-
 static int InstallSignal(int sig, void (*handler)(int)) {
   struct sigaction sa;
 
@@ -123,12 +93,13 @@ int main(int argc, char* argv[]) {
     orig_args.emplace_back(argv[i]);
   }
 
-  sigset_t graceful_signal_set;
-  BlockGracefulSignals(&graceful_signal_set);
-
   // install crash signal handlers
   InstallSignal(SIGSEGV, HandleCrashSignal);
   InstallSignal(SIGABRT, HandleCrashSignal);
+  // Ignore SIGHUP before CreateSession() so libfuse leaves SIGHUP untouched
+  // (fuse_set_signal_handlers only overrides SIG_DFL) and stray SIGHUPs never
+  // unmount a live client. Hot-upgrade handover is driven purely over UDS.
+  InstallSignal(SIGHUP, SIG_IGN);
 
   //  parse gflags
   int rc = dingofs::ParseFlags(&argc, &argv, extras);
@@ -223,8 +194,6 @@ int main(int argc, char* argv[]) {
 
   fuse_server = new FuseServer();
   if (fuse_server == nullptr) return EXIT_FAILURE;
-  // Null the global after delete; the graceful signal thread is joined before
-  // this cleanup runs.
   auto defer_free = dingofs::MakeScopedCleanup([&]() {
     delete fuse_server;
     fuse_server = nullptr;
@@ -262,17 +231,6 @@ int main(int argc, char* argv[]) {
       dingofs::MakeScopedCleanup([&]() { fuse_server->SessionUnmount(); });
 
   fuse_server->ArmHandoverController();
-
-  std::atomic<bool> graceful_signal_thread_stopped{false};
-
-  auto graceful_signal_thread = StartGracefulSignalThread(
-      graceful_signal_set, &graceful_signal_thread_stopped);
-
-  auto defer_signal_thread = dingofs::MakeScopedCleanup([&]() {
-    graceful_signal_thread_stopped.store(true);
-    pthread_kill(graceful_signal_thread.native_handle(), SIGHUP);
-    if (graceful_signal_thread.joinable()) graceful_signal_thread.join();
-  });
 
   if (fuse_server->Serve() == 1) return EXIT_FAILURE;
 
