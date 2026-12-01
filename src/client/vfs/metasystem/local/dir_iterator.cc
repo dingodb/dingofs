@@ -181,7 +181,7 @@ bool DirIteratorManager::Load(const Json::Value& value) {
       uint64_t fh = sub_item["fh"].asUInt64();
 
       auto dir_iterator = DirIterator::New(ino, fh, {});
-      if (!dir_iterator->Load(item)) {
+      if (!dir_iterator->Load(sub_item)) {
         LOG(ERROR) << fmt::format(
             "[meta.dir_iterator] load dir({}) iterator fail.", ino);
         return false;
