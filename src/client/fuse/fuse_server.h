@@ -17,6 +17,7 @@
 #ifndef DINGOFS_SRC_CLIENT_FUSE_FUSE_SERVER_H_
 #define DINGOFS_SRC_CLIENT_FUSE_FUSE_SERVER_H_
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -63,8 +64,6 @@ class FuseServer {
   // back (resume receive, keep serving). Set once during FuseOpInit, before any
   // handover can be requested.
   void SetHandoverCheckpoint(std::function<Status()> checkpoint);
-  // Wake the handover controller; called from the graceful signal thread.
-  void TriggerHandover();
 
  private:
   int AddMountOptions();
@@ -102,6 +101,7 @@ class FuseServer {
 
   // manager metrics
   bvar::Status<std::string> fd_comm_metrics_;
+  bvar::Status<uint32_t> hotupgrade_protocol_metrics_;
 };
 
 }  // namespace fuse

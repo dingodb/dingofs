@@ -22,6 +22,7 @@ file(GLOB TEST_DINGOFS_CLIENT_FUSE_SRCS
 
 add_executable(test_fuse_upgrade
   ${TEST_DINGOFS_CLIENT_FUSE_SRCS}
+  ${CMAKE_SOURCE_DIR}/src/client/fuse/upgrade/handover_client.cc
   ${CMAKE_SOURCE_DIR}/src/client/fuse/upgrade/handover_controller.cc
   ${CMAKE_SOURCE_DIR}/src/client/fuse/upgrade/handover_server.cc
 )
