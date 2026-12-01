@@ -63,7 +63,7 @@ DEFINE_uint32(fuse_max_threads, 64, "max threads for libfuse");
 DEFINE_validator(fuse_max_threads, brpc::PassValidate);
 
 // hot-upgrade controlled drain (#1): the old process drains in-flight FUSE
-// requests and runs the flush+dump checkpoint before exiting on SIGHUP.
+// requests and runs the flush+dump checkpoint before exiting for handover.
 // Declared in common/options/client.h.
 DEFINE_uint32(fuse_hotupgrade_drain_timeout_ms, 30000,
               "max time to wait for the session to drain before aborting the "
@@ -109,11 +109,9 @@ int FuseServer::Init(const std::string& program_name,
 FuseServer::~FuseServer() {
   unlink(fd_comm_file_.c_str());
 
-  // Stop both handover threads BEFORE freeing init_fbuf_: the handover server's
-  // accept loop reads &init_fbuf_ (init_msg_) when handing off, and the
-  // controller drives the server. Stop controller first, then the server.
-  if (handover_controller_) handover_controller_->Stop();
+  // Join the accept loop before stopping the controller it can wake.
   if (handover_server_) handover_server_->Stop();
+  if (handover_controller_) handover_controller_->Stop();
 
   FreeFuseInitBuf();
   fuse_opt_free_args(&args_);
@@ -300,6 +298,8 @@ int FuseServer::SessionLoop() {
 int FuseServer::Serve() {
   // export fd_comm_path value for new dingo-client use
   ExportMetrics(kFdCommPathKey, fd_comm_file_);
+  hotupgrade_protocol_metrics_.set_value(1);
+  hotupgrade_protocol_metrics_.expose_as("dingo", "hotupgrade_protocol_version");
 
   LOG(INFO) << fmt::format(
       "dingo-client start loop, singlethread={} max_threads={}.",
@@ -351,8 +351,8 @@ void FuseServer::DestroySession() {
   // handover -- e.g. an external SIGTERM/SIGINT exits the loop while a drain is
   // in flight. Joining it here guarantees it never touches a freed session.
   // Stop is idempotent, so the dtor's later Stop is a no-op.
-  if (handover_controller_) handover_controller_->Stop();
   if (handover_server_) handover_server_->Stop();
+  if (handover_controller_) handover_controller_->Stop();
 
   if (session_ != nullptr) {
     fuse_remove_signal_handlers(session_);
@@ -394,22 +394,14 @@ void FuseServer::ArmHandoverController() {
   handover_controller_ = std::make_unique<HandoverController>(
       std::move(options), handover_server_.get(), session_handover_.get());
   handover_controller_->Start();
+  handover_server_->SetOnHandoverReady(
+      [this]() { handover_controller_->RequestHandover(); });
 }
 
 void FuseServer::SetHandoverCheckpoint(std::function<Status()> checkpoint) {
   // Called from FuseOpInit during Serve(), after ArmHandoverController().
   CHECK(handover_controller_ != nullptr) << "handover controller not armed";
   handover_controller_->SetCheckpoint(std::move(checkpoint));
-}
-
-void FuseServer::TriggerHandover() {
-  // Called from the graceful signal thread on SIGHUP (normal context, not an
-  // async signal handler). Just wakes the handover controller -- the controller
-  // runs the actual drain -> checkpoint -> exit on its own thread. It is armed
-  // in ArmHandoverController() before the signal thread starts, so it is always
-  // present here.
-  CHECK(handover_controller_ != nullptr) << "handover controller not armed";
-  handover_controller_->RequestHandover();
 }
 
 }  // namespace fuse

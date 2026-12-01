@@ -18,6 +18,7 @@
 #define DINGOFS_SRC_CLIENT_FUSE_UPGRADE_HANDOVER_SERVER_H_
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -50,6 +51,9 @@ class HandoverServer : public HandoverPeer {
   HandoverServer(const HandoverServer&) = delete;
   HandoverServer& operator=(const HandoverServer&) = delete;
 
+  // Invoked from AcceptLoop right after SendFd succeeds. Set before Start().
+  void SetOnHandoverReady(std::function<void()> on_handover_ready);
+
   // Create+bind+listen the UDS socket and run the accept loop on its own
   // (joinable) thread. No-op on failure (the endpoint is simply unavailable).
   void Start();
@@ -67,12 +71,13 @@ class HandoverServer : public HandoverPeer {
  private:
   void AcceptLoop();
   bool IsHandoverInFlight();
-  void SetClientFd(int fd, pid_t pid);
-  void CloseClientFd();
+  uint64_t SetClientFd(int fd, pid_t pid);
+  void CloseClientFd(uint64_t expected_gen = 0);
 
   std::string socket_path_;
   std::function<int()> get_dev_fd_;
   const struct fuse_buf* init_msg_;
+  std::function<void()> on_handover_ready_;
 
   std::thread thread_;
   std::atomic<bool> running_{false};
@@ -86,6 +91,7 @@ class HandoverServer : public HandoverPeer {
   int stop_event_fd_{-1};  // eventfd to wake the accept loop on Stop
 
   std::mutex mutex_;
+  uint64_t client_gen_{0};
   int client_fd_{-1};
   pid_t client_pid_{-1};  // pid of the connected new process (SO_PEERCRED)
 };
