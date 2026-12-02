@@ -24,14 +24,15 @@
 namespace dingofs {
 namespace utils {
 
-const uint32_t kBufSize = 36;
+constexpr uint32_t kUuidStrLen = 36;
+constexpr uint32_t kUuidBufSize = kUuidStrLen + 1;  // +1 for NUL terminator
 
 std::string GenerateUUID() {
   uuid_t out;
-  char buf[kBufSize];
+  char buf[kUuidBufSize];
   uuid_generate(out);
   uuid_unparse_lower(out, buf);
-  std::string str(&buf[0], kBufSize);
+  std::string str(&buf[0], kUuidStrLen);
   return str;
 }
 
@@ -51,31 +52,31 @@ std::string GenerateUUIDFastly() {
 
   // layout: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx (hi:16 hex, lo:16 hex)
   static constexpr char kHex[] = "0123456789abcdef";
-  char buf[kBufSize];
+  char buf[kUuidStrLen];
   char* p = buf;
   for (int i = 0; i < 32; i++) {
     if (i == 8 || i == 12 || i == 16 || i == 20) *p++ = '-';
     uint64_t v = (i < 16) ? hi : lo;
     *p++ = kHex[(v >> ((15 - (i & 15)) * 4)) & 0xf];
   }
-  return std::string(buf, kBufSize);
+  return std::string(buf, kUuidStrLen);
 }
 
 std::string GenerateUUIDTime() {
   uuid_t out;
-  char buf[kBufSize];
+  char buf[kUuidBufSize];
   uuid_generate_time(out);
   uuid_unparse_lower(out, buf);
-  std::string str(&buf[0], kBufSize);
+  std::string str(&buf[0], kUuidStrLen);
   return str;
 }
 
 std::string GenerateUUIDRandom() {
   uuid_t out;
-  char buf[kBufSize];
+  char buf[kUuidBufSize];
   uuid_generate_random(out);
   uuid_unparse_lower(out, buf);
-  std::string str(&buf[0], kBufSize);
+  std::string str(&buf[0], kUuidStrLen);
   return str;
 }
 }  // namespace utils
