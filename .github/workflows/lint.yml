@@ -1,0 +1,25 @@
+name: Lint
+
+on:
+  pull_request:
+    branches: [main, 'v5.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Match the local LLVM 21 toolchain so format output agrees.
+      - run: pip install "clang-format==21.*" "clang-tidy==21.*"
+      # No compile_commands.json here, so naming runs locally only (scripts/lint/check_changed.py).
+      - name: clang-format on changed lines
+        run: python3 scripts/lint/check_changed.py --base "origin/${{ github.base_ref }}"
+      - name: Lint self-test
+        run: bash scripts/lint/test_check_changed.sh
+      - name: Agent docs stay short and reference real paths
+        run: python3 scripts/lint/check_agent_docs.py
