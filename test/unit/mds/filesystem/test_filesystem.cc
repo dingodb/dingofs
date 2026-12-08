@@ -1143,15 +1143,20 @@ TEST(FileSystemHashPartitionTest, RenameWithSameDirKeepsParentCacheVersion) {
 
   FileSystem::RenameParam rename_param;
   rename_param.old_parent = dir_ino;
-  rename_param.old_name = "file1";
   rename_param.new_parent = dir_ino;
-  rename_param.new_name = "file2";
-  FileSystem::RenameResult rename_result;
-  ASSERT_TRUE(fs->Rename(ctx, rename_param, rename_result).ok());
+  // repeated renames: the cache must keep up every time, not just once
+  for (int i = 1; i <= 3; ++i) {
+    rename_param.old_name = "file" + std::to_string(i);
+    rename_param.new_name = "file" + std::to_string(i + 1);
+    FileSystem::RenameResult rename_result;
+    ASSERT_TRUE(fs->Rename(ctx, rename_param, rename_result).ok());
 
-  auto parent_inode = fs->GetInodeCache().Get(dir_ino);
-  ASSERT_TRUE(parent_inode != nullptr);
-  ASSERT_EQ(parent_inode->CompleteVersion(), rename_result.new_parent_inode.version());
+    auto parent_inode = fs->GetInodeCache().Get(dir_ino);
+    ASSERT_TRUE(parent_inode != nullptr);
+    ASSERT_EQ(parent_inode->CompleteVersion(),
+              rename_result.new_parent_inode.version())
+        << "rename " << i;
+  }
 
   operation_processor->Stop();
 }
