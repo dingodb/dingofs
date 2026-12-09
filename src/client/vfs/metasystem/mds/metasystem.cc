@@ -18,6 +18,7 @@
 #include <openssl/rsa.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -177,25 +178,46 @@ void MDSMetaSystem::Stop(bool skip_unmount) {
 
   stopped_.store(true);
 
-  FlushAllFile();
+  const auto stop_begin = std::chrono::steady_clock::now();
+  const auto phase = [](const char* name, auto&& action) {
+    const auto begin = std::chrono::steady_clock::now();
+    LOG(INFO) << "[meta.fs.stop] phase=" << name << " state=begin";
+    action();
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - begin)
+                                .count();
+    LOG(INFO) << "[meta.fs.stop] phase=" << name
+              << " state=end elapsed_ms=" << elapsed_ms;
+    if (elapsed_ms >= 1000) {
+      LOG(WARNING) << "[meta.fs.stop] slow phase=" << name
+                   << " elapsed_ms=" << elapsed_ms;
+    }
+  };
 
-  crontab_manager_.Stop();
+  phase("flush_all_files", [&] { FlushAllFile(); });
 
-  batch_processor_.Stop();
+  phase("crontab", [&] { crontab_manager_.Stop(); });
 
-  compact_processor_.Stop();
+  phase("batch_processor", [&] { batch_processor_.Stop(); });
 
-  block_cache_cleaner_.Stop();
+  phase("compact_processor", [&] { compact_processor_.Stop(); });
 
-  executor_.Stop();
+  phase("block_cache_cleaner", [&] { block_cache_cleaner_.Stop(); });
 
-  bg_executor_.Stop();
+  phase("executor", [&] { executor_.Stop(); });
+
+  phase("bg_executor", [&] { bg_executor_.Stop(); });
 
   // Skipped when this is the old process handing off its session to the new
   // process.
-  if (!skip_unmount) UnmountFs();
+  if (!skip_unmount) phase("unmount_fs", [&] { UnmountFs(); });
 
-  mds_client_.Stop();
+  phase("mds_client", [&] { mds_client_.Stop(); });
+
+  LOG(INFO) << "[meta.fs.stop] total_elapsed_ms="
+            << std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - stop_begin)
+                   .count();
 
   LOG(INFO) << fmt::format("[meta.fs] stopped metasystem, skip_unmount({}).",
                            skip_unmount);
