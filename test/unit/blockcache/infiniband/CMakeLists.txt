@@ -12,16 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_executable(test_blockcache_infiniband
-    inflight_rpc_test.cc
+file(GLOB_RECURSE TEST_BLOCKCACHE_INFINIBAND_SRCS CONFIGURE_DEPENDS "*.cc")
+
+add_library(test_blockcache_infiniband OBJECT
+  ${TEST_BLOCKCACHE_INFINIBAND_SRCS}
 )
 target_compile_features(test_blockcache_infiniband PRIVATE cxx_std_20)
 
 target_link_libraries(test_blockcache_infiniband
-    blockcache_core
-    ${TEST_DEPS}
-)
+  ibverbs::ibverbs
 
-set_target_properties(test_blockcache_infiniband PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${TEST_EXECUTABLE_OUTPUT_PATH}
+  PROTO_OBJS
+
+  blockcache_infiniband
+  blockcache_net
+  blockcache_core
+
+  protobuf::libprotobuf
+  ${TEST_DEPS_WITHOUT_MAIN}
 )
