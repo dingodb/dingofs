@@ -15,6 +15,9 @@
 """DingoFS file-like object."""
 
 import errno
+import threading
+from contextlib import nullcontext
+from typing import Optional
 
 from .exceptions import DingofsError
 
@@ -22,6 +25,13 @@ from .exceptions import DingofsError
 def _raise_if_error(s) -> None:
     if not s.ok():
         raise DingofsError(s.ToSysErrNo(), s.ToString())
+
+
+class _InodeAppendLock:
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
 
 
 class DingoFile:
@@ -34,7 +44,8 @@ class DingoFile:
     Do not instantiate directly — use :meth:`Client.open` instead.
     """
 
-    def __init__(self, core, ino: int, fh: int, path: str, mode: str) -> None:
+    def __init__(self, core, ino: int, fh: int, path: str, mode: str,
+                 _append_lock: Optional[_InodeAppendLock] = None) -> None:
         self._core = core
         self._ino = ino
         self._fh = fh
@@ -42,6 +53,8 @@ class DingoFile:
         self._mode = mode
         self._offset: int = 0
         self._closed: bool = False
+        self._lock = threading.Lock()
+        self._append_lock = _append_lock
 
     # ------------------------------------------------------------------
     # Properties
@@ -81,18 +94,21 @@ class DingoFile:
 
     def read(self, size: int = -1) -> bytes:
         """Read up to *size* bytes; ``-1`` reads to end of file."""
-        self._check_open()
-        self._check_readable()
-        if size == -1:
-            s, attr = self._core.GetAttr(self._ino)
+        with self._lock:
+            self._check_open()
+            self._check_readable()
+            if size == -1:
+                s, attr = self._core.GetAttr(self._ino)
+                _raise_if_error(s)
+                size = max(0, attr.length - self._offset)
+            if size == 0:
+                return b""
+            s, data = self._core.read_bytes(
+                self._ino, size, self._offset, self._fh
+            )
             _raise_if_error(s)
-            size = max(0, attr.length - self._offset)
-        if size == 0:
-            return b""
-        s, data = self._core.read_bytes(self._ino, size, self._offset, self._fh)
-        _raise_if_error(s)
-        self._offset += len(data)
-        return data
+            self._offset += len(data)
+            return data
 
     def read_into(self, buf: "bytearray | memoryview", size: int = -1) -> int:
         """Read directly into a writable buffer without an intermediate copy.
@@ -111,12 +127,16 @@ class DingoFile:
         self._check_readable()
         if size == -1:
             size = len(buf)
-        if size == 0:
-            return 0
-        s, n = self._core.read_into(self._ino, buf, size, self._offset, self._fh)
-        _raise_if_error(s)
-        self._offset += n
-        return n
+        with self._lock:
+            self._check_open()
+            if size == 0:
+                return 0
+            s, n = self._core.read_into(
+                self._ino, buf, size, self._offset, self._fh
+            )
+            _raise_if_error(s)
+            self._offset += n
+            return n
 
     def write(self, data: "bytes | bytearray | memoryview") -> int:
         """Write *data* and return the number of bytes written.
@@ -125,19 +145,38 @@ class DingoFile:
         (``bytes``, ``bytearray``, ``memoryview``, ``numpy.ndarray``, etc.).
         The underlying buffer pointer is passed directly to C++ without
         copying.
+
+        Appends serialize GetAttr + Write per inode within one Client.
+        Appends are not globally atomic across clients or processes.
         """
         self._check_open()
         self._check_writable()
-        if "a" in self._mode:
-            s, attr = self._core.GetAttr(self._ino)
-            _raise_if_error(s)
-            self._offset = attr.length
-        s, wsize = self._core.Write(
-            self._ino, data, len(data), self._offset, self._fh
-        )
-        _raise_if_error(s)
-        self._offset += wsize
-        return wsize
+        # Pin the buffer against resizing even while waiting for the handle.
+        with memoryview(data) as view:
+            data_len = view.nbytes
+            # Never hold the inode lock while waiting for the handle.
+            with self._lock:
+                self._check_open()
+                if data_len == 0:
+                    return 0
+
+                append = "a" in self._mode
+                inode_lock = (
+                    self._append_lock.lock
+                    if append and self._append_lock is not None
+                    else nullcontext()
+                )
+                with inode_lock:
+                    if append:
+                        s, attr = self._core.GetAttr(self._ino)
+                        _raise_if_error(s)
+                    write_offset = attr.length if append else self._offset
+                    s, wsize = self._core.Write(
+                        self._ino, view, data_len, write_offset, self._fh
+                    )
+                    _raise_if_error(s)
+                    self._offset = write_offset + wsize
+                    return wsize
 
     def seek(self, offset: int, whence: int = 0) -> int:
         """Set the file position.
@@ -145,26 +184,28 @@ class DingoFile:
         *whence* is one of ``os.SEEK_SET`` (0), ``os.SEEK_CUR`` (1),
         or ``os.SEEK_END`` (2).  Returns the new absolute position.
         """
-        self._check_open()
-        if whence == 0:  # SEEK_SET
-            new_offset = offset
-        elif whence == 1:  # SEEK_CUR
-            new_offset = self._offset + offset
-        elif whence == 2:  # SEEK_END
-            s, attr = self._core.GetAttr(self._ino)
-            _raise_if_error(s)
-            new_offset = attr.length + offset
-        else:
-            raise OSError(errno.EINVAL, f"invalid whence value: {whence}")
-        if new_offset < 0:
-            raise OSError(errno.EINVAL, "negative seek position")
-        self._offset = new_offset
-        return self._offset
+        with self._lock:
+            self._check_open()
+            if whence == 0:  # SEEK_SET
+                new_offset = offset
+            elif whence == 1:  # SEEK_CUR
+                new_offset = self._offset + offset
+            elif whence == 2:  # SEEK_END
+                s, attr = self._core.GetAttr(self._ino)
+                _raise_if_error(s)
+                new_offset = attr.length + offset
+            else:
+                raise OSError(errno.EINVAL, f"invalid whence value: {whence}")
+            if new_offset < 0:
+                raise OSError(errno.EINVAL, "negative seek position")
+            self._offset = new_offset
+            return self._offset
 
     def tell(self) -> int:
         """Return the current file position."""
-        self._check_open()
-        return self._offset
+        with self._lock:
+            self._check_open()
+            return self._offset
 
     # ------------------------------------------------------------------
     # Flush and close
@@ -172,9 +213,10 @@ class DingoFile:
 
     def flush(self) -> None:
         """Flush write buffers to the server."""
-        self._check_open()
-        s = self._core.Flush(self._ino, self._fh)
-        _raise_if_error(s)
+        with self._lock:
+            self._check_open()
+            s = self._core.Flush(self._ino, self._fh)
+            _raise_if_error(s)
 
     def fsync(self, datasync: bool = False) -> None:
         """Sync file data to durable storage.
@@ -182,20 +224,31 @@ class DingoFile:
         If *datasync* is ``True``, only data (not metadata) is synced
         (equivalent to ``fdatasync``).
         """
-        self._check_open()
-        s = self._core.Fsync(self._ino, int(datasync), self._fh)
-        _raise_if_error(s)
+        with self._lock:
+            self._check_open()
+            s = self._core.Fsync(self._ino, int(datasync), self._fh)
+            _raise_if_error(s)
 
     def close(self) -> None:
-        """Flush and release the file handle.  Idempotent."""
-        if self._closed:
-            return
-        self._closed = True  # mark first to prevent re-entry
+        """Flush and release the file handle.  Idempotent.
+
+        Once a thread marks the handle closed, concurrent close() calls
+        return immediately without waiting for Flush or Release.
+        """
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._append_lock = None
+        flush_failed = True
         try:
             s = self._core.Flush(self._ino, self._fh)
             _raise_if_error(s)
+            flush_failed = False
         finally:
-            self._core.Release(self._ino, self._fh)
+            rs = self._core.Release(self._ino, self._fh)
+            if not flush_failed:
+                _raise_if_error(rs)
 
     # ------------------------------------------------------------------
     # Context manager

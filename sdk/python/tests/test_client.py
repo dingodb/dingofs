@@ -23,8 +23,14 @@ Strategy:
 """
 
 import errno
+import gc
 import os
 import stat
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, call
 
 import pytest
@@ -257,6 +263,91 @@ class TestDirectory:
 # ===========================================================================
 
 class TestOpen:
+    @pytest.mark.parametrize("modes", [("ab",), ("a", "ab")])
+    def test_concurrent_append(self, modes):
+        c, core = make_client()
+        status = ok_status()
+        core.Create.side_effect = [
+            (status, 41, make_attr(ino=10)),
+            (err_status(errno.EEXIST), 0, None),
+        ]
+        contents = bytearray()
+
+        def get_attr(ino):
+            attr = SimpleNamespace(length=len(contents))
+            time.sleep(0)  # Let another writer run after the length snapshot.
+            return status, attr
+
+        def write(ino, data, size, offset, fh):
+            contents[offset:offset + size] = data
+            return status, size
+
+        core.GetAttr.side_effect = get_attr
+        core.Write.side_effect = write
+        start = threading.Barrier(4)
+        records = [i.to_bytes(4, "big") for i in range(512)]
+        with ExitStack() as stack:
+            first = stack.enter_context(c.open("/file", modes[0]))
+            assert first.write(b"seed") == 4
+            files = [first]
+            if len(modes) == 2:
+                second = stack.enter_context(c.open("/file", modes[1]))
+                core.Lookup.assert_called_once_with(_ROOT_INO, "file")
+                core.Open.assert_called_once_with(10, os.O_WRONLY | os.O_APPEND)
+                assert first._append_lock is not None
+                assert second._append_lock is first._append_lock
+                files.append(second)
+
+            def append(worker):
+                f = files[worker % len(files)]
+                start.wait(timeout=5)
+                for record in records[worker::4]:
+                    assert f.write(record) == len(record)
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(append, range(4)))
+
+        assert contents[:4] == b"seed"
+        assert len(contents) == 4 + len(records) * 4
+        actual = [contents[i:i + 4] for i in range(4, len(contents), 4)]
+        assert sorted(actual) == records
+
+    def test_append_lock_lifetime(self):
+        c, _ = make_client()
+        first = c.open("/file", "a")
+        second = c.open("/alias", "ab")  # Same inode under another name.
+        assert first._append_lock is second._append_lock
+        first.close()
+        assert len(c._append_locks) == 1
+        second.close()
+        gc.collect()
+        assert not c._append_locks
+
+    @pytest.mark.parametrize("failure", [None, "status", "exception"])
+    def test_stop_clears_append_locks_after_core_stop(self, failure):
+        c, core = make_client()
+        with c.open("/file", "ab") as f:
+            lock = f._append_lock
+
+        def stop():
+            assert c._append_locks[10] is lock
+            if failure == "exception":
+                raise RuntimeError("stop failed")
+            return err_status(errno.EIO) if failure == "status" else ok_status()
+
+        core.Stop.side_effect = stop
+        if failure == "exception":
+            with pytest.raises(RuntimeError, match="stop failed"):
+                c.stop()
+        elif failure == "status":
+            with pytest.raises(DingofsError) as exc_info:
+                c.stop()
+            assert exc_info.value.errno == errno.EIO
+        else:
+            c.stop()
+        core.Stop.assert_called_once_with()
+        assert not c._append_locks
+
     def test_open_rb_returns_dingofile(self):
         c, core = make_client(paths={"/file.txt": 10})
         f = c.open("/file.txt", "rb")
@@ -271,6 +362,86 @@ class TestOpen:
         f = c.open("/data/new.txt", "wb")
         assert isinstance(f, DingoFile)
         core.Create.assert_called_once()
+
+    @pytest.mark.parametrize("mode", ["wb", "ab", "w+", "a+", "r+b"])
+    def test_open_directory_for_write_fails(self, mode):
+        c, core = make_client()
+        core.Create.return_value = (err_status(errno.EEXIST), 0, None)
+        core.Lookup.return_value = (ok_status(), make_attr(mode=stat.S_IFDIR))
+        with pytest.raises(DingofsError) as exc_info:
+            c.open("/dir", mode)
+        assert exc_info.value.errno == errno.EISDIR
+        core.Lookup.assert_called_once_with(_ROOT_INO, "dir")
+        core.Open.assert_not_called()
+
+    @pytest.mark.parametrize("mode", ["wb", "r+b"])
+    def test_open_root_for_write_fails(self, mode):
+        c, core = make_client()
+        with pytest.raises(DingofsError) as exc_info:
+            c.open("/", mode)
+        assert exc_info.value.errno == errno.EISDIR
+        core.Create.assert_not_called()
+        core.Open.assert_not_called()
+
+    @pytest.mark.parametrize("missing_at", ["Lookup", "Open"])
+    def test_open_retries_create_after_unlink(self, missing_at):
+        c, core = make_client()
+        core.Create.side_effect = [
+            (err_status(errno.EEXIST), 0, None),
+            (ok_status(), 43, make_attr(ino=11)),
+        ]
+        if missing_at == "Lookup":
+            core.Lookup.return_value = (err_status(errno.ENOENT), None)
+        else:
+            core.Open.return_value = (err_status(errno.ENOENT), 0)
+
+        with c.open("/f", "ab") as f:
+            assert f.write(b"hello") == 5
+        core.GetAttr.assert_called_once_with(11)
+        core.Release.assert_called_once_with(11, 43)
+        assert core.Create.call_count == 2
+        core.Lookup.assert_called_once_with(_ROOT_INO, "f")
+        if missing_at == "Lookup":
+            core.Open.assert_not_called()
+        else:
+            core.Open.assert_called_once_with(10, os.O_WRONLY | os.O_APPEND)
+
+    @pytest.mark.parametrize("missing_at", ["Lookup", "Open"])
+    def test_open_stops_after_eight_unlink_races(self, missing_at):
+        c, core = make_client()
+        core.Create.side_effect = [(err_status(errno.EEXIST), 0, None)] * 8
+        if missing_at == "Lookup":
+            core.Lookup.return_value = (err_status(errno.ENOENT), None)
+        else:
+            core.Open.return_value = (err_status(errno.ENOENT), 0)
+        with pytest.raises(DingofsError) as exc_info:
+            c.open("/f", "ab")
+        assert exc_info.value.errno == errno.ENOENT
+        assert core.Create.call_count == core.Lookup.call_count == 8
+        assert core.Open.call_count == (8 if missing_at == "Open" else 0)
+
+    @pytest.mark.parametrize("mode,create_errno,flags", [
+        ("ab", errno.ENOSPC, os.O_WRONLY | os.O_APPEND),
+        ("wb", errno.EEXIST, os.O_WRONLY | os.O_TRUNC),
+    ])
+    def test_open_existing_file(self, mode, create_errno, flags):
+        c, core = make_client()
+        core.Create.return_value = (err_status(create_errno), 0, None)
+        with c.open("/f", mode):
+            core.Lookup.assert_called_once_with(_ROOT_INO, "f")
+            core.Open.assert_called_once_with(10, flags)
+        core.Release.assert_called_once_with(10, 42)
+
+    def test_open_missing_file_preserves_enospc(self):
+        c, core = make_client()
+        core.Create.return_value = (err_status(errno.ENOSPC), 0, None)
+        core.Lookup.return_value = (err_status(errno.ENOENT), None)
+        with pytest.raises(DingofsError) as exc_info:
+            c.open("/f", "ab")
+        assert exc_info.value.errno == errno.ENOSPC
+        core.Create.assert_called_once()
+        core.Lookup.assert_called_once_with(_ROOT_INO, "f")
+        core.Open.assert_not_called()
 
     def test_open_invalid_mode_raises_valueerror(self):
         c, _ = make_client()
@@ -544,6 +715,60 @@ class TestScandir:
         it.close()      # release handle before iteration finishes
         core.ReleaseDir.assert_called_once()
         assert list(it) == []   # exhausted after close
+
+    def test_close_waits_for_readdir(self):
+        c, core = make_client()
+        it = c.scandir("/data")
+        entered = threading.Event()
+        resume = threading.Event()
+        closing = threading.Event()
+        first = make_dir_entry("a", 11)
+
+        def read_dir(ino, fh, offset, with_attr, handler):
+            handler(first, 1)
+            handler(make_dir_entry("b", 12), 2)
+            entered.set()
+            assert resume.wait(5)
+            core.ReleaseDir.assert_not_called()
+            return ok_status()
+
+        def close():
+            closing.set()
+            it.close()
+
+        core.ReadDir.side_effect = read_dir
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            reading = pool.submit(next, it)
+            try:
+                assert entered.wait(5)
+                closed = pool.submit(close)
+                assert closing.wait(5)
+                with pytest.raises(TimeoutError):
+                    closed.result(timeout=0.05)
+                core.ReleaseDir.assert_not_called()
+            finally:
+                resume.set()
+            assert reading.result(timeout=5) is first
+            closed.result(timeout=5)
+        assert list(it) == []
+        core.ReleaseDir.assert_called_once_with(10, 42)
+
+    def test_concurrent_close_releases_once(self):
+        c, core = make_client()
+        it = c.scandir("/data")
+        start = threading.Barrier(2)
+
+        def close():
+            start.wait(timeout=5)
+            it.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(close) for _ in range(2)]
+            for future in calls:
+                future.result(timeout=5)
+        core.ReleaseDir.assert_called_once_with(10, 42)
+        assert list(it) == []
+        core.ReadDir.assert_not_called()
 
     def test_scandir_opendir_error_propagates(self):
         c, core = make_client(paths={"/data": 5})
