@@ -47,6 +47,8 @@ class SessionManager final {
   Gate::Holder EnterGate() { return Gate::Holder(gate_); }
 
  private:
+  friend class SessionManagerTest;
+
   Future<> CleanupSessions();
 
   bool running_ = false;
