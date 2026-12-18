@@ -15,6 +15,7 @@
 #include "client_bindings.h"
 
 #include <cstring>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -22,6 +23,7 @@
 #include <Python.h>
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
@@ -33,8 +35,33 @@
 #include "common/status.h"
 #include "binding_client.h"
 
+namespace {
+
+namespace nb = nanobind;
+
+struct PyBufferView {
+  Py_buffer view{};
+
+  PyBufferView(PyObject* obj, int flags) {
+    if (PyObject_GetBuffer(obj, &view, flags) < 0) {
+      throw nb::python_error();
+    }
+  }
+  ~PyBufferView() { PyBuffer_Release(&view); }
+
+  PyBufferView(const PyBufferView&) = delete;
+  PyBufferView& operator=(const PyBufferView&) = delete;
+
+  const char* data() const {
+    return view.buf ? static_cast<const char*>(view.buf) : "";
+  }
+  char* mutable_data() const { return static_cast<char*>(view.buf); }
+  size_t size() const { return static_cast<size_t>(view.len); }
+};
+
+}  // namespace
+
 void DefineClientBindings(nanobind::module_& m) {
-  namespace nb = nanobind;
   using dingofs::Attr;
   using dingofs::DirEntry;
   using dingofs::FsStat;
@@ -205,21 +232,16 @@ void DefineClientBindings(nanobind::module_& m) {
       .def("read_into",
            [](BindingClient& self, Ino ino, nb::object buf,
               uint64_t size, uint64_t offset, uint64_t fh) {
-             Py_buffer view;
-             if (PyObject_GetBuffer(buf.ptr(), &view,
-                                    PyBUF_WRITABLE | PyBUF_SIMPLE) < 0) {
-               throw nb::python_error();
-             }
+             PyBufferView buf_view(buf.ptr(), PyBUF_WRITABLE | PyBUF_SIMPLE);
              DataBuffer data_buf;
              uint64_t rsize = 0;
              Status s = self.Read(ino, &data_buf, size, offset, fh, &rsize);
              if (!s.ok()) {
-               PyBuffer_Release(&view);
                return std::make_tuple(s, static_cast<uint64_t>(0));
              }
              std::vector<IOVec> iovecs = data_buf.GatherIOVecs();
-             char* dst = static_cast<char*>(view.buf);
-             size_t dst_cap = static_cast<size_t>(view.len);
+             char* dst = buf_view.mutable_data();
+             size_t dst_cap = buf_view.size();
              size_t copied = 0;
              for (const IOVec& iov : iovecs) {
                size_t n = std::min(iov.iov_len, dst_cap - copied);
@@ -227,7 +249,6 @@ void DefineClientBindings(nanobind::module_& m) {
                std::memcpy(dst + copied, iov.iov_base, n);
                copied += n;
              }
-             PyBuffer_Release(&view);
              return std::make_tuple(s, static_cast<uint64_t>(copied));
            })
 
@@ -236,21 +257,23 @@ void DefineClientBindings(nanobind::module_& m) {
       // Uses Python C API PyObject_GetBuffer / PyBUF_SIMPLE for zero-copy access.
       .def("Write",
            [](BindingClient& self, Ino ino, nb::object data,
-              uint64_t size, uint64_t offset, uint64_t fh) {
-             Py_buffer view;
-             if (PyObject_GetBuffer(data.ptr(), &view, PyBUF_SIMPLE) < 0) {
-               throw nb::python_error();
+              std::optional<uint64_t> size, uint64_t offset, uint64_t fh) {
+             PyBufferView buf_view(data.ptr(), PyBUF_SIMPLE);
+             const uint64_t buf_len = static_cast<uint64_t>(buf_view.size());
+             const uint64_t actual_size = size.value_or(buf_len);
+             if (actual_size > buf_len) {
+               const std::string msg =
+                   "Write size " + std::to_string(actual_size) +
+                   " exceeds buffer length " + std::to_string(buf_len);
+               throw nb::value_error(msg.c_str());
              }
-             const char* buf_ptr = static_cast<const char*>(view.buf);
-             size_t buf_len = static_cast<size_t>(view.len);
-             uint64_t actual_size =
-                 (size == 0) ? static_cast<uint64_t>(buf_len) : size;
              uint64_t wsize = 0;
-             Status s = self.Write(ino, buf_ptr, actual_size, offset, fh,
-                                   &wsize);
-             PyBuffer_Release(&view);
+             Status s = self.Write(ino, buf_view.data(), actual_size, offset,
+                                   fh, &wsize);
              return std::make_tuple(s, wsize);
-           })
+           },
+           nb::arg("ino"), nb::arg("data"), nb::arg("size").none(),
+           nb::arg("offset"), nb::arg("fh"))
 
       .def("Flush",
            [](BindingClient& self, Ino ino, uint64_t fh) {
