@@ -27,13 +27,20 @@
  *     Full I/O tests.  Skipped when DINGOFS_MDS_ADDRS is not set.
  */
 
+#include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <future>
+#include <set>
+#include <string>
 #include <sys/stat.h>
+#include <thread>
+#include <vector>
 
 #include "libdingofs.h"
 
@@ -485,6 +492,294 @@ cleanup:
 #undef CK
 }
 
+// Mock-only handle lifecycle tests.
+
+namespace mock {
+void Reset();
+void Pause(const char* name);
+void Resume(const char* name);
+bool WaitFor(const char* name);
+std::vector<std::string> Calls();
+void FailNext(const char* name, int error);
+}  // namespace mock
+
+struct MockMount {
+    uintptr_t h = dingofs_new();
+    int result = dingofs_mount(h, "mock", "mockfs", "/mock");
+    bool mounted = result == 0;
+
+    MockMount() { mock::Reset(); }
+
+    int Umount() {
+        mounted = false;
+        return dingofs_umount(h);
+    }
+
+    ~MockMount() {
+        if (mounted) dingofs_umount(h);
+        dingofs_delete(h);
+    }
+};
+
+template <typename Predicate>
+static bool wait_until(Predicate ready) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!ready()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+// fstat observes removal without taking the paused operation's offset lock.
+static bool wait_for_removal(uintptr_t h, int fd) {
+    struct stat st;
+    return wait_until([&] { return dingofs_fstat(h, fd, &st) == -EBADF; });
+}
+
+static bool one_close_succeeded(int a, int b) {
+    return (a == 0 && b == -EBADF) || (b == 0 && a == -EBADF);
+}
+
+static bool calls_are(const std::vector<std::string>& expected) {
+    auto calls = mock::Calls();
+    if (calls == expected) return true;
+    printf("Unexpected mock call sequence:");
+    for (const auto& call : calls) printf(" %s", call.c_str());
+    printf("\n");
+    return false;
+}
+
+static void test_close_waits_for_io(bool write) {
+    const char* name = write ? "close_waits_for_write" : "close_waits_for_read";
+    MockMount mount;
+    EXPECT_EQ(name, mount.result, 0);
+    auto h = mount.h;
+    int fd = dingofs_open(h, "/file", O_CREAT | O_RDWR, 0644);
+    EXPECT_EQ(name, fd >= 3, true);
+    EXPECT_EQ(name, dingofs_pwrite(h, fd, "x", 1, 0), 1);
+
+    const char* op = write ? "Write" : "Read";
+    auto io = [&] {
+        char c = 'x';
+        return write ? dingofs_write(h, fd, &c, 1) : dingofs_read(h, fd, &c, 1);
+    };
+    mock::Reset();
+    mock::Pause(op);
+    auto pending = std::async(std::launch::async, io);
+    bool started = mock::WaitFor(op);
+    auto close = std::async(std::launch::async, dingofs_close, h, fd);
+
+    bool waiting = wait_for_removal(h, fd) && calls_are({op});
+    mock::Resume(op);
+
+    EXPECT_EQ(name, started && waiting, true);
+    EXPECT_EQ(name, pending.get(), 1);
+    EXPECT_EQ(name, close.get(), 0);
+    EXPECT_EQ(name, io(), -EBADF);
+    EXPECT_EQ(name, calls_are({op, std::string(op) + "Done", "Flush",
+                               "FlushDone", "Release", "ReleaseDone"}), true);
+    PASS(name);
+}
+
+static void test_close_stress() {
+    const char* name = "close_stress";
+    MockMount mount;
+    EXPECT_EQ(name, mount.result, 0);
+    auto h = mount.h;
+    for (int round = 0; round < 32; ++round) {
+        int fd = dingofs_open(h, "/file", O_CREAT | O_RDWR, 0644);
+        EXPECT_EQ(name, fd >= 3, true);
+        EXPECT_EQ(name, dingofs_pwrite(h, fd, "x", 1, 0), 1);
+
+        constexpr int kWorkers = 4;
+        std::atomic<int> ready{0};
+        std::atomic<bool> failed{false};
+        auto all_ready = [&] { return ready == kWorkers; };
+        auto worker = [&] {
+            struct stat st;
+            char c = 'x';
+            for (int i = 0; i < 64; ++i) {
+                auto check = [&](int rc, int expected) {
+                    if (i > 0 && rc == -EBADF) return;
+                    if (rc != expected) failed = true;
+                };
+                check(dingofs_pread(h, fd, &c, 1, 0), 1);
+                check(dingofs_pwrite(h, fd, "x", 1, 0), 1);
+                check(dingofs_fstat(h, fd, &st), 0);
+                check(dingofs_ioctl(h, fd, 0, &c), 0);
+                // Race both closes only after every worker has done I/O.
+                if (i == 0) {
+                    ++ready;
+                    if (!wait_until(all_ready)) failed = true;
+                }
+            }
+        };
+        auto close = [&] {
+            if (!wait_until(all_ready)) return -ETIMEDOUT;
+            return dingofs_close(h, fd);
+        };
+        auto first = std::async(std::launch::async, close);
+        auto second = std::async(std::launch::async, close);
+        std::thread workers[kWorkers];
+        for (auto& t : workers) t = std::thread(worker);
+        for (auto& t : workers) t.join();
+        EXPECT_EQ(name, failed.load(), false);
+        EXPECT_EQ(name, one_close_succeeded(first.get(), second.get()), true);
+    }
+    PASS(name);
+}
+
+static void test_closedir_waits_for_readdir() {
+    const char* name = "closedir_waits_for_readdir";
+    MockMount mount;
+    EXPECT_EQ(name, mount.result, 0);
+    auto h = mount.h;
+    EXPECT_EQ(name, dingofs_mkdir(h, "/child", 0755), 0);
+    uint64_t dh;
+    EXPECT_EQ(name, dingofs_opendir(h, "/", &dh), 0);
+
+    mock::Pause("ReadDir");
+    dingofs_dirent_t entry;
+    auto read = std::async(std::launch::async, dingofs_readdir,
+                           h, dh, &entry, 1);
+    bool started = mock::WaitFor("ReadDir");
+
+    // The losing close proves the handle was removed while ReadDir was paused.
+    std::atomic<bool> removed{false};
+    auto close = [&] {
+        int rc = dingofs_closedir(h, dh);
+        if (rc == -EBADF) removed = true;
+        return rc;
+    };
+    auto first = std::async(std::launch::async, close);
+    auto second = std::async(std::launch::async, close);
+    bool waiting = wait_until([&] { return removed.load(); }) &&
+                   calls_are({"ReadDir"});
+    mock::Resume("ReadDir");
+
+    EXPECT_EQ(name, started && waiting, true);
+    EXPECT_EQ(name, read.get(), 1);
+    EXPECT_EQ(name, one_close_succeeded(first.get(), second.get()), true);
+    EXPECT_EQ(name, dingofs_readdir(h, dh, &entry, 1), -EBADF);
+    EXPECT_EQ(name, calls_are({"ReadDir", "ReadDirDone", "ReleaseDir",
+                               "ReleaseDirDone"}), true);
+    PASS(name);
+}
+
+static void test_concurrent_readdir() {
+    const char* name = "concurrent_readdir";
+    MockMount mount;
+    EXPECT_EQ(name, mount.result, 0);
+    auto h = mount.h;
+    constexpr int kEntries = 160;  // More than one ReadDir batch.
+    constexpr int kReaders = 4;
+    for (int i = 0; i < kEntries; ++i) {
+        std::string path = "/" + std::to_string(i);
+        EXPECT_EQ(name, dingofs_mkdir(h, path.c_str(), 0755), 0);
+    }
+
+    for (int round = 0; round < 16; ++round) {
+        uint64_t dh;
+        EXPECT_EQ(name, dingofs_opendir(h, "/", &dh), 0);
+        std::atomic<int> count{0};
+        std::atomic<bool> failed{false};
+        std::promise<void> start;
+        auto go = start.get_future().share();
+        std::vector<uint64_t> seen[kReaders];
+        std::thread readers[kReaders];
+        for (int i = 0; i < kReaders; ++i) {
+            readers[i] = std::thread([&, i, go] {
+                go.wait();
+                dingofs_dirent_t entry;
+                int rc;
+                while ((rc = dingofs_readdir(h, dh, &entry, 1)) == 1) {
+                    seen[i].push_back(entry.d_ino);
+                    ++count;
+                }
+                if (rc != 0 && rc != -EBADF) failed = true;
+            });
+        }
+        start.set_value();
+        // Alternate full scans with closes during a scan.
+        int target = round % 2 == 0 ? kEntries : kEntries / 2;
+        bool reached = wait_until([&] { return count >= target; });
+        int rc = dingofs_closedir(h, dh);
+        for (auto& t : readers) t.join();
+        EXPECT_EQ(name, reached && !failed, true);
+        EXPECT_EQ(name, rc, 0);
+        std::set<uint64_t> unique;
+        for (const auto& entries : seen) {
+            unique.insert(entries.begin(), entries.end());
+        }
+        EXPECT_EQ(name, unique.size(), count.load());
+        EXPECT_EQ(name, count <= kEntries, true);
+    }
+    PASS(name);
+}
+
+static void test_umount_retirement(bool fail_flush) {
+    const char* name = fail_flush ? "umount_flush_error" : "umount_retirement";
+    MockMount mount;
+    EXPECT_EQ(name, mount.result, 0);
+    auto h = mount.h;
+    int fd = dingofs_open(h, "/file", O_CREAT | O_RDWR, 0644);
+    EXPECT_EQ(name, fd >= 3, true);
+    uint64_t dh;
+    EXPECT_EQ(name, dingofs_opendir(h, "/", &dh), 0);
+    if (fail_flush) {
+        mock::FailNext("Flush", ENOSPC);
+        mock::FailNext("ReleaseDir", EIO);
+        mock::FailNext("Stop", EIO);
+    }
+
+    char c;
+    dingofs_dirent_t entry;
+    mock::Pause("Read");
+    mock::Pause("ReadDir");
+    auto read = std::async(std::launch::async, dingofs_read, h, fd, &c, 1);
+    bool reading = mock::WaitFor("Read");
+    auto readdir = std::async(std::launch::async, dingofs_readdir,
+                              h, dh, &entry, 1);
+    bool listing = mock::WaitFor("ReadDir");
+    auto stop = std::async(std::launch::async, [&] { return mount.Umount(); });
+    bool waiting = wait_for_removal(h, fd) && calls_are({"Read", "ReadDir"});
+    mock::Resume("Read");
+    bool released = mock::WaitFor("ReleaseDone");
+    mock::Resume("ReadDir");
+
+    EXPECT_EQ(name, reading && listing && waiting && released, true);
+    EXPECT_EQ(name, read.get(), 0);
+    EXPECT_EQ(name, readdir.get(), 1);
+    EXPECT_EQ(name, stop.get(), fail_flush ? -ENOSPC : 0);
+    EXPECT_EQ(name, dingofs_read(h, fd, &c, 1), -EBADF);
+    EXPECT_EQ(name, dingofs_readdir(h, dh, &entry, 1), -EBADF);
+    EXPECT_EQ(name, calls_are({"Read", "ReadDir", "ReadDone", "Flush",
+                               "FlushDone", "Release", "ReleaseDone",
+                               "ReadDirDone", "ReleaseDir", "ReleaseDirDone",
+                               "Stop", "StopDone"}), true);
+    PASS(name);
+}
+
+static void test_close_errors() {
+    const char* name = "close_errors";
+    MockMount mount;
+    EXPECT_EQ(name, mount.result, 0);
+    auto h = mount.h;
+    for (bool fail_flush : {true, false}) {
+        int fd = dingofs_open(h, "/file", O_CREAT | O_RDWR, 0644);
+        EXPECT_EQ(name, fd >= 3, true);
+        mock::Reset();
+        if (fail_flush) mock::FailNext("Flush", ENOSPC);
+        mock::FailNext("Release", EIO);
+        EXPECT_EQ(name, dingofs_close(h, fd), fail_flush ? -ENOSPC : -EIO);
+        EXPECT_EQ(name, dingofs_close(h, fd), -EBADF);
+        EXPECT_EQ(name, calls_are({"Flush", "FlushDone", "Release",
+                                   "ReleaseDone"}), true);
+    }
+    PASS(name);
+}
+
 /* ============================================================================
  * Entry point
  * ============================================================================ */
@@ -517,6 +812,17 @@ int main(void) {
         fsname     ? fsname     : "mockfs",
         mountpoint ? mountpoint : "/mock"
     );
+
+    if (!mds_addrs) {
+        test_close_waits_for_io(false);
+        test_close_waits_for_io(true);
+        test_close_stress();
+        test_closedir_waits_for_readdir();
+        test_concurrent_readdir();
+        test_umount_retirement(false);
+        test_umount_retirement(true);
+        test_close_errors();
+    }
 
     printf("\n=== Results: %d passed, %d failed, %d skipped ===\n",
            g_pass, g_fail, g_skip);

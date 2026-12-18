@@ -26,22 +26,28 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <gflags/gflags.h>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <sys/stat.h>
 
 #include "client/vfs/data_buffer.h"
-#include "common/meta.h"
-#include "common/status.h"
 #include "common/io_buffer.h"   // IOBuffer, IOBuf
+#include "common/meta.h"
+#include "common/metrics/client/client.h"
+#include "common/status.h"
+#include "common/trace/trace_manager.h"
 
 using dingofs::Attr;
 using dingofs::DirEntry;
@@ -50,6 +56,85 @@ using dingofs::Ino;
 using dingofs::Status;
 using dingofs::client::DataBuffer;
 using dingofs::client::IOVec;
+
+// Keep the call log independent of the filesystem lock so paused I/O
+// cannot block unrelated operations or hide an early release.
+namespace mock {
+namespace {
+
+std::mutex mu;
+std::condition_variable cv;
+std::set<std::string> paused;
+std::map<std::string, Status> failures;
+std::vector<std::string> calls;
+
+Status Call(const char* name) {
+    std::unique_lock<std::mutex> lk(mu);
+    calls.emplace_back(name);
+    auto failure = failures.extract(name);
+    cv.notify_all();
+    cv.wait(lk, [&] { return !paused.count(name); });
+    return failure.empty() ? Status::OK() : std::move(failure.mapped());
+}
+
+struct Completion {
+    explicit Completion(const char* name) : name(name), status(Call(name)) {}
+
+    ~Completion() {
+        std::lock_guard<std::mutex> lk(mu);
+        calls.emplace_back(std::string(name) + "Done");
+        cv.notify_all();
+    }
+
+    const char* name;
+    Status status;
+};
+
+}  // namespace
+
+void Reset() {
+    std::lock_guard<std::mutex> lk(mu);
+    calls.clear();
+    paused.clear();
+    failures.clear();
+    cv.notify_all();
+}
+
+void Pause(const char* name) {
+    std::lock_guard<std::mutex> lk(mu);
+    paused.insert(name);
+}
+
+void Resume(const char* name) {
+    std::lock_guard<std::mutex> lk(mu);
+    paused.erase(name);
+    cv.notify_all();
+}
+
+bool WaitFor(const char* name) {
+    std::unique_lock<std::mutex> lk(mu);
+    return cv.wait_for(lk, std::chrono::seconds(5), [&] {
+        return std::find(calls.begin(), calls.end(), name) != calls.end();
+    });
+}
+
+std::vector<std::string> Calls() {
+    std::lock_guard<std::mutex> lk(mu);
+    return calls;
+}
+
+void FailNext(const char* name, int error) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (error == ENOSPC) {
+        failures[name] = Status::NoSpace(name);
+    } else if (error == EIO) {
+        failures[name] = Status::IoError(name);
+    } else {
+        throw std::invalid_argument("unsupported mock errno");
+    }
+}
+
+}  // namespace mock
 
 // ============================================================================
 // In-memory filesystem state
@@ -116,6 +201,8 @@ static MockFS g_fs;
 namespace dingofs {
 namespace client {
 
+ClientSession::~ClientSession() = default;
+
 BindingClient::BindingClient()  : vfs_(nullptr) {}
 BindingClient::~BindingClient() = default;
 
@@ -126,7 +213,7 @@ Status BindingClient::Start(const BindingConfig&) {
 }
 
 Status BindingClient::Stop() {
-    return Status::OK();
+    return mock::Completion("Stop").status;
 }
 
 Status BindingClient::StatFs(Ino, FsStat* fs_stat) {
@@ -193,8 +280,8 @@ Status BindingClient::MkDir(Ino parent, const std::string& name,
     Ino ino = g_fs.alloc_ino();
     INode nd;
     nd.attr = g_fs.make_attr(ino, S_IFDIR | (mode & 07777), uid, gid);
-    g_fs.inodes[ino] = nd;
     pit->second.children[name] = ino;
+    g_fs.inodes[ino] = nd;
 
     *attr = g_fs.inodes[ino].attr;
     return Status::OK();
@@ -227,6 +314,9 @@ Status BindingClient::OpenDir(Ino ino, uint64_t* fh, bool& need_cache) {
 
 Status BindingClient::ReadDir(Ino ino, uint64_t /*fh*/, uint64_t offset,
                               bool with_attr, ReadDirHandler handler) {
+    mock::Completion call("ReadDir");
+    if (!call.status.ok()) return call.status;
+
     std::lock_guard<std::mutex> lk(g_fs.mu);
     auto it = g_fs.inodes.find(ino);
     if (it == g_fs.inodes.end()) return Status::NotExist("not found");
@@ -248,7 +338,9 @@ Status BindingClient::ReadDir(Ino ino, uint64_t /*fh*/, uint64_t offset,
     return Status::OK();
 }
 
-Status BindingClient::ReleaseDir(Ino, uint64_t) { return Status::OK(); }
+Status BindingClient::ReleaseDir(Ino, uint64_t) {
+    return mock::Completion("ReleaseDir").status;
+}
 
 Status BindingClient::Create(Ino parent, const std::string& name,
                              uint32_t uid, uint32_t gid, uint32_t mode,
@@ -267,8 +359,8 @@ Status BindingClient::Create(Ino parent, const std::string& name,
         ino = g_fs.alloc_ino();
         INode nd;
         nd.attr = g_fs.make_attr(ino, S_IFREG | (mode & 07777), uid, gid);
-        g_fs.inodes[ino] = nd;
         pit->second.children[name] = ino;
+        g_fs.inodes[ino] = nd;
     }
 
     *fh   = g_fs.alloc_fh();
@@ -294,6 +386,9 @@ Status BindingClient::Open(Ino ino, int /*flags*/, uint64_t* fh) {
 Status BindingClient::Read(Ino ino, DataBuffer* data_buffer,
                            uint64_t size, uint64_t offset,
                            uint64_t /*fh*/, uint64_t* out_rsize) {
+    mock::Completion call("Read");
+    if (!call.status.ok()) return call.status;
+
     std::lock_guard<std::mutex> lk(g_fs.mu);
     auto it = g_fs.inodes.find(ino);
     if (it == g_fs.inodes.end()) return Status::NotExist("not found");
@@ -315,6 +410,9 @@ Status BindingClient::Read(Ino ino, DataBuffer* data_buffer,
 Status BindingClient::Write(Ino ino, const char* buf, uint64_t size,
                             uint64_t offset, uint64_t /*fh*/,
                             uint64_t* out_wsize) {
+    mock::Completion call("Write");
+    if (!call.status.ok()) return call.status;
+
     std::lock_guard<std::mutex> lk(g_fs.mu);
     auto it = g_fs.inodes.find(ino);
     if (it == g_fs.inodes.end()) return Status::NotExist("not found");
@@ -329,9 +427,15 @@ Status BindingClient::Write(Ino ino, const char* buf, uint64_t size,
     return Status::OK();
 }
 
-Status BindingClient::Flush(Ino, uint64_t)           { return Status::OK(); }
-Status BindingClient::Fsync(Ino, int, uint64_t)       { return Status::OK(); }
-Status BindingClient::Release(Ino, uint64_t)          { return Status::OK(); }
+Status BindingClient::Flush(Ino, uint64_t) {
+    return mock::Completion("Flush").status;
+}
+
+Status BindingClient::Fsync(Ino, int, uint64_t) { return Status::OK(); }
+
+Status BindingClient::Release(Ino, uint64_t) {
+    return mock::Completion("Release").status;
+}
 
 Status BindingClient::Unlink(Ino parent, const std::string& name) {
     std::lock_guard<std::mutex> lk(g_fs.mu);
@@ -374,8 +478,8 @@ Status BindingClient::Symlink(Ino parent, const std::string& name,
     INode nd;
     nd.attr = g_fs.make_attr(ino, S_IFLNK | 0777, uid, gid);
     nd.link = link;
-    g_fs.inodes[ino] = nd;
     pit->second.children[name] = ino;
+    g_fs.inodes[ino] = nd;
 
     *attr = g_fs.inodes[ino].attr;
     return Status::OK();
