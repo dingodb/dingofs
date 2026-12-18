@@ -25,6 +25,8 @@ Strategy:
 import errno
 import os
 import stat
+import threading
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from unittest.mock import MagicMock, patch, call
 
 import pytest
@@ -544,6 +546,60 @@ class TestScandir:
         it.close()      # release handle before iteration finishes
         core.ReleaseDir.assert_called_once()
         assert list(it) == []   # exhausted after close
+
+    def test_close_waits_for_readdir(self):
+        c, core = make_client()
+        it = c.scandir("/data")
+        entered = threading.Event()
+        resume = threading.Event()
+        closing = threading.Event()
+        first = make_dir_entry("a", 11)
+
+        def read_dir(ino, fh, offset, with_attr, handler):
+            handler(first, 1)
+            handler(make_dir_entry("b", 12), 2)
+            entered.set()
+            assert resume.wait(5)
+            core.ReleaseDir.assert_not_called()
+            return ok_status()
+
+        def close():
+            closing.set()
+            it.close()
+
+        core.ReadDir.side_effect = read_dir
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            reading = pool.submit(next, it)
+            try:
+                assert entered.wait(5)
+                closed = pool.submit(close)
+                assert closing.wait(5)
+                with pytest.raises(TimeoutError):
+                    closed.result(timeout=0.05)
+                core.ReleaseDir.assert_not_called()
+            finally:
+                resume.set()
+            assert reading.result(timeout=5) is first
+            closed.result(timeout=5)
+        assert list(it) == []
+        core.ReleaseDir.assert_called_once_with(10, 42)
+
+    def test_concurrent_close_releases_once(self):
+        c, core = make_client()
+        it = c.scandir("/data")
+        start = threading.Barrier(2)
+
+        def close():
+            start.wait(timeout=5)
+            it.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(close) for _ in range(2)]
+            for future in calls:
+                future.result(timeout=5)
+        core.ReleaseDir.assert_called_once_with(10, 42)
+        assert list(it) == []
+        core.ReadDir.assert_not_called()
 
     def test_scandir_opendir_error_propagates(self):
         c, core = make_client(paths={"/data": 5})

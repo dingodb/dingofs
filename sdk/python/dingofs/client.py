@@ -39,6 +39,7 @@ Typical usage::
 """
 
 import os
+import threading
 from typing import List, Optional
 
 try:
@@ -129,8 +130,7 @@ class ScandirIterator:
     * The ``offset`` carried by the last accepted entry is used as the
       starting point for the next ReadDir call (standard FUSE convention:
       offset passed to the handler = "resume here to get the next entry").
-    * ``close()`` calls ReleaseDir immediately, even if iteration is not
-      finished — matching the guarantee of ``os.scandir``.
+    * ``close()`` waits for any in-flight ReadDir before releasing the handle.
 
     Supports both for-loop iteration and with-statement, like os.scandir().
     """
@@ -145,6 +145,7 @@ class ScandirIterator:
         self._offset: int  = 0
         self._exhausted    = False
         self._closed       = False
+        self._lock         = threading.Lock()
 
     # ------------------------------------------------------------------
     # Iterator protocol
@@ -154,11 +155,14 @@ class ScandirIterator:
         return self
 
     def __next__(self):
-        if not self._buffer and not self._exhausted:
-            self._fetch()
-        if not self._buffer:
-            raise StopIteration
-        return self._buffer.pop(0)
+        with self._lock:
+            if self._closed:
+                raise StopIteration
+            if not self._buffer and not self._exhausted:
+                self._fetch()
+            if not self._buffer:
+                raise StopIteration
+            return self._buffer.pop(0)
 
     # ------------------------------------------------------------------
     # Context-manager protocol
@@ -172,7 +176,9 @@ class ScandirIterator:
 
     def close(self) -> None:
         """Release the directory handle and discard any buffered entries."""
-        if not self._closed:
+        with self._lock:
+            if self._closed:
+                return
             self._closed    = True
             self._exhausted = True
             self._buffer.clear()
@@ -183,10 +189,7 @@ class ScandirIterator:
     # ------------------------------------------------------------------
 
     def _fetch(self) -> None:
-        """Pull the next batch of entries via ReadDir."""
-        if self._exhausted or self._closed:
-            return
-
+        """Pull the next batch via ReadDir while the caller holds _lock."""
         batch: list = []
         last_offset  = self._offset
 
@@ -418,9 +421,8 @@ class Client:
         iterates; no more than ``ScandirIterator._BATCH_SIZE`` entries
         are held in memory at any one time.
 
-        The returned object can also be used as a context manager
-        (``with client.scandir(path) as it:``); the directory handle is
-        released when the iterator is exhausted or ``close()`` is called.
+        Use ``with client.scandir(path) as it:`` or call ``close()`` to release
+        the directory handle, even after exhausting the iterator.
 
         Raises:
             DingofsError: on failure.
