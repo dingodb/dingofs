@@ -25,6 +25,7 @@
 #include <utility>
 
 #include "blockcache/common/status_helper.h"
+#include "blockcache/core/reactor/coroutine.h"
 #include "blockcache/core/reactor/timer.h"
 #include "blockcache/infiniband/base/completion_queue.h"
 #include "blockcache/infiniband/base/device.h"
@@ -69,14 +70,17 @@ Future<> SessionManager::Shutdown() {
   running_ = false;
 
   cleanup_timer_->Cancel();
+  while (cleanuping_) {
+    co_await Yield();
+  }
 
-  for (const SessionUPtr& session : sessions_) {
-    (void)co_await session->Shutdown();
+  for (size_t i = 0; i < sessions_.size(); ++i) {
+    (void)co_await sessions_[i]->Shutdown();
   }
 
   co_await gate_.Close();
-  for (const SessionUPtr& session : sessions_) {
-    const bool succ = co_await session->Shutdown();
+  for (size_t i = 0; i < sessions_.size(); ++i) {
+    const bool succ = co_await sessions_[i]->Shutdown();
     CHECK(succ)
         << "a session outlived the gate with a receive slot still lent out";
   }
@@ -108,7 +112,7 @@ Future<Status> SessionManager::AddSession(SessionUPtr session) {
 
 Future<> SessionManager::CleanupSessions() {
   Gate::Holder holder(gate_);
-  if (!holder.ok()) {
+  if (!holder.ok() || !running_ || cleanuping_) {
     co_return;
   }
 
@@ -116,19 +120,15 @@ Future<> SessionManager::CleanupSessions() {
     session->FailIfIdle(IdleTimeoutNs());
   }
 
-  if (!running_ || cleanuping_) {
-    co_return;
-  }
-
   cleanuping_ = true;
   size_t count = 0;
-  for (SessionUPtr& session : sessions_) {
-    if (session->Alive()) {
+  for (size_t i = 0; i < sessions_.size(); ++i) {
+    if (sessions_[i]->Alive()) {
       continue;
     }
 
-    if (co_await session->Shutdown()) {
-      session.reset();
+    if (co_await sessions_[i]->Shutdown()) {
+      sessions_[i].reset();
       ++count;
     }
   }
