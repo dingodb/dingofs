@@ -320,6 +320,9 @@ int dingofs_umount(uintptr_t h);
  *           O_CREAT, O_TRUNC, O_APPEND, …
  * `mode`   Creation mode bits (used only when O_CREAT is set).
  *
+ * O_APPEND serializes GetAttr + Write per inode within one DingoInstance.
+ * Appends are not globally atomic across instances or processes.
+ *
  * Returns a non-negative fd on success, -errno on failure.
  */
 int dingofs_open(uintptr_t h, const char* path, int flags, mode_t mode);
@@ -333,6 +336,9 @@ ssize_t dingofs_read(uintptr_t h, int fd, void* buf, size_t count);
 
 /*
  * dingofs_write() — write at the current file position.
+ *
+ * O_APPEND serializes GetAttr + Write per inode within one DingoInstance.
+ * Appends are not globally atomic across instances or processes.
  *
  * Returns bytes written, or -errno on failure.
  */

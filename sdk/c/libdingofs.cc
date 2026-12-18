@@ -17,13 +17,18 @@
 #include "libdingofs.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <climits>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -49,11 +54,30 @@ using dingofs::client::BindingClient;
 using dingofs::client::IOVec;
 
 static constexpr Ino kRootIno = 1;
+static constexpr int kMaxOpenRetries = 8;
 static constexpr int kReadDirBatch = 128;  // entries per ReadDir call
 
 // ============================================================================
 // Internal per-instance data structures
 // ============================================================================
+
+struct DingoInstance;
+
+// Lock ordering: FdShard::mu ; FileEntry::mu -> InodeAppendLock::mu
+// Each operation acquires at most one fd lock, always before the inode lock.
+// Waiting for a read on that fd must not stall appends on other fds.
+struct InodeAppendLock {
+    InodeAppendLock(DingoInstance* d, Ino i) : owner(d), ino(i) {}
+    ~InodeAppendLock();
+    InodeAppendLock(const InodeAppendLock&) = delete;
+    InodeAppendLock& operator=(const InodeAppendLock&) = delete;
+    InodeAppendLock(InodeAppendLock&&) = delete;
+    InodeAppendLock& operator=(InodeAppendLock&&) = delete;
+
+    std::mutex mu;
+    DingoInstance* const owner;
+    const Ino ino;
+};
 
 // Per-fd state: inode, low-level file handle, current offset, open flags.
 struct FileEntry {
@@ -62,15 +86,100 @@ struct FileEntry {
     int      flags;
     std::mutex mu;    // serialises offset reads/updates on this fd
     int64_t  offset;
+    const std::shared_ptr<InodeAppendLock> append_lock;
 
-    FileEntry(Ino i, uint64_t f, int fl)
-        : ino(i), fh(f), flags(fl), offset(0) {}
+    FileEntry(Ino i, uint64_t f, int fl,
+              std::shared_ptr<InodeAppendLock> append = nullptr)
+        : ino(i), fh(f), flags(fl), offset(0), append_lock(std::move(append)) {}
+
+    // A lookup can outlive its shard lock. Admit operations and close the
+    // gate on the same atomic so a late lookup cannot use a released fh.
+    bool TryEnter() {
+        uint64_t s = gate_state_.load(std::memory_order_relaxed);
+        while ((s & kClosingBit) == 0) {
+            if (gate_state_.compare_exchange_weak(
+                    s, s + 1, std::memory_order_acquire,
+                    std::memory_order_relaxed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Exit() {
+        uint64_t prev = gate_state_.fetch_sub(1, std::memory_order_acq_rel);
+        if ((prev & kClosingBit) != 0 && (prev & ~kClosingBit) == 1) {
+            std::lock_guard<std::mutex> lk(close_mu_);
+            close_cv_.notify_all();
+        }
+    }
+
+    void BeginCloseAndWait() {
+        uint64_t prev = gate_state_.fetch_or(kClosingBit,
+                                             std::memory_order_acq_rel);
+        if ((prev & ~kClosingBit) == 0) return;
+
+        std::unique_lock<std::mutex> lk(close_mu_);
+        close_cv_.wait(lk, [this] {
+            return (gate_state_.load(std::memory_order_acquire) &
+                    ~kClosingBit) == 0;
+        });
+    }
+
+ private:
+    static_assert(std::atomic<uint64_t>::is_always_lock_free);
+    static constexpr uint64_t kClosingBit = 1ULL << 63;
+    std::atomic<uint64_t> gate_state_{0};
+    std::mutex close_mu_;
+    std::condition_variable close_cv_;
+};
+
+class FileOpGuard {
+ public:
+    FileOpGuard() = default;
+
+    static FileOpGuard TryAcquire(std::shared_ptr<FileEntry> entry) {
+        if (!entry || !entry->TryEnter()) return {};
+        return FileOpGuard(std::move(entry));
+    }
+
+    FileOpGuard(const FileOpGuard&) = delete;
+    FileOpGuard& operator=(const FileOpGuard&) = delete;
+    FileOpGuard(FileOpGuard&&) noexcept = default;
+    FileOpGuard& operator=(FileOpGuard&& other) noexcept {
+        if (this != &other) {
+            if (entry_) entry_->Exit();
+            entry_ = std::move(other.entry_);
+        }
+        return *this;
+    }
+
+    ~FileOpGuard() {
+        if (entry_) entry_->Exit();
+    }
+
+    explicit operator bool() const { return entry_ != nullptr; }
+    FileEntry* operator->() const { return entry_.get(); }
+
+ private:
+    explicit FileOpGuard(std::shared_ptr<FileEntry> entry)
+        : entry_(std::move(entry)) {}
+
+    std::shared_ptr<FileEntry> entry_;
+};
+
+static constexpr size_t kFdShards = 64;
+struct alignas(64) FdShard {
+    std::shared_mutex mu;
+    std::unordered_map<int, std::shared_ptr<FileEntry>> fds;
 };
 
 // Per-directory-handle state: inode, low-level dir handle, entry buffer.
 struct DirState {
     Ino      ino;
     uint64_t fh;
+    std::mutex mu;
+    bool closed = false;
     uint64_t readdir_offset;   // resume offset for next ReadDir call
     bool     exhausted;
     std::vector<DirEntry> buf;
@@ -89,14 +198,17 @@ struct DingoInstance {
     // dingofs_conf_set(h, "init.glog", "false") before dingofs_mount().
     DingoInstance() { config.init_glog = true; }
 
+    // Must outlive FileEntry destruction during ~DingoInstance().
+    std::mutex append_mu;
+    std::unordered_map<Ino, std::weak_ptr<InodeAppendLock>> append_locks;
+
     // --- file descriptor table ---
-    std::mutex fd_mu;
-    std::unordered_map<int, std::unique_ptr<FileEntry>> fds;
-    int next_fd = 3;         // 0/1/2 reserved by POSIX convention
+    FdShard fd_shards[kFdShards];
+    std::atomic<uint32_t> next_fd{3};  // 0/1/2 reserved by POSIX convention
 
     // --- directory handle table ---
     std::mutex dh_mu;
-    std::unordered_map<uint64_t, std::unique_ptr<DirState>> dirs;
+    std::unordered_map<uint64_t, std::shared_ptr<DirState>> dirs;
     uint64_t next_dh = 1;
 };
 
@@ -134,22 +246,25 @@ static void attr_to_stat(const Attr& a, struct stat* st) {
     st->st_ctim.tv_sec = static_cast<time_t>(a.ctime);
 }
 
+static bool is_directory_attr(const Attr& a) {
+    return a.type == dingofs::FileType::kDirectory || S_ISDIR(a.mode);
+}
+
 // Resolve an absolute path string to an inode number by walking components
 // one at a time via BindingClient::Lookup.
 //
 // Returns 0 on success with *out set, or -errno on failure.
-static int lookup_path(BindingClient* c,
-                       const std::string& raw_path, Ino* out) {
+static int lookup_path(BindingClient* c, const std::string& raw_path, Ino* out,
+                       Attr* out_attr = nullptr) {
     // Strip trailing slashes; keep bare "/" intact.
     std::string path = raw_path;
     while (path.size() > 1 && path.back() == '/') path.pop_back();
 
-    if (path == "/") {
-        *out = kRootIno;
-        return 0;
-    }
-
-    Ino cur = kRootIno;
+    // Paths with no lookup components (including "/" and "/.") name root.
+    Attr last_attr{};
+    last_attr.ino = kRootIno;
+    last_attr.type = dingofs::FileType::kDirectory;
+    last_attr.mode = S_IFDIR | 0755;
     size_t pos = (path[0] == '/') ? 1 : 0;
 
     while (pos < path.size()) {
@@ -158,14 +273,13 @@ static int lookup_path(BindingClient* c,
 
         std::string comp = path.substr(pos, end - pos);
         if (!comp.empty() && comp != ".") {
-            Attr attr{};
-            Status s = c->Lookup(cur, comp, &attr);
+            Status s = c->Lookup(last_attr.ino, comp, &last_attr);
             if (!s.ok()) return to_err(s);
-            cur = attr.ino;
         }
         pos = end + 1;
     }
-    *out = cur;
+    *out = last_attr.ino;
+    if (out_attr) *out_attr = std::move(last_attr);
     return 0;
 }
 
@@ -189,31 +303,91 @@ static void split_path(const std::string& path,
     }
 }
 
-// Allocate a new fd (caller must hold fd_mu).
-static int alloc_fd(DingoInstance* d,
-                    Ino ino, uint64_t fh, int flags) {
-    int fd = d->next_fd++;
-    d->fds.emplace(fd, std::make_unique<FileEntry>(ino, fh, flags));
-    return fd;
+static FdShard& fd_shard(DingoInstance* d, int fd) {
+    return d->fd_shards[static_cast<size_t>(fd) & (kFdShards - 1)];
+}
+
+static std::shared_ptr<InodeAppendLock> get_or_create_append_lock(
+    DingoInstance* d, Ino ino) {
+    std::lock_guard<std::mutex> lk(d->append_mu);
+    auto& weak = d->append_locks[ino];
+    auto lock = weak.lock();
+    if (!lock) {
+        lock = std::make_shared<InodeAppendLock>(d, ino);
+        weak = lock;
+    }
+    return lock;
+}
+
+InodeAppendLock::~InodeAppendLock() {
+    std::lock_guard<std::mutex> lk(owner->append_mu);
+    auto it = owner->append_locks.find(ino);
+    if (it != owner->append_locks.end() && it->second.expired()) {
+        owner->append_locks.erase(it);
+    }
+}
+
+static int alloc_fd(DingoInstance* d, Ino ino, uint64_t fh, int flags,
+                    std::shared_ptr<InodeAppendLock> append_lock = nullptr) {
+    auto entry = std::make_shared<FileEntry>(ino, fh, flags,
+                                             std::move(append_lock));
+    for (int probe = 0; probe < 4096; ++probe) {
+        uint32_t candidate = d->next_fd.load(std::memory_order_relaxed);
+        uint32_t next;
+        do {
+            next = candidate == static_cast<uint32_t>(INT_MAX)
+                       ? 3 : candidate + 1;
+        } while (!d->next_fd.compare_exchange_weak(
+            candidate, next, std::memory_order_relaxed));
+
+        int fd = static_cast<int>(candidate);
+        auto& shard = fd_shard(d, fd);
+        std::unique_lock<std::shared_mutex> lk(shard.mu);
+        if (shard.fds.try_emplace(fd, entry).second) return fd;
+    }
+    return -EMFILE;
+}
+
+static FileOpGuard acquire_file(DingoInstance* d, int fd) {
+    if (fd < 3) return {};
+    std::shared_ptr<FileEntry> entry;
+    {
+        auto& shard = fd_shard(d, fd);
+        std::shared_lock<std::shared_mutex> lk(shard.mu);
+        auto it = shard.fds.find(fd);
+        if (it == shard.fds.end()) return {};
+        entry = it->second;
+    }
+    return FileOpGuard::TryAcquire(std::move(entry));
+}
+
+static int release_file(DingoInstance* d,
+                        const std::shared_ptr<FileEntry>& entry) {
+    entry->BeginCloseAndWait();
+    Status fs = d->client.Flush(entry->ino, entry->fh);
+    Status rs = d->client.Release(entry->ino, entry->fh);
+    return to_err(fs.ok() ? rs : fs);
 }
 
 // Allocate a new directory handle (caller must hold dh_mu).
 static uint64_t alloc_dh(DingoInstance* d, Ino ino, uint64_t fh) {
     uint64_t dh = d->next_dh++;
-    d->dirs.emplace(dh, std::make_unique<DirState>(ino, fh));
+    d->dirs.emplace(dh, std::make_shared<DirState>(ino, fh));
     return dh;
 }
 
-// Look up a FileEntry; returns nullptr if fd is not open.
-static FileEntry* get_file(DingoInstance* d, int fd) {
-    auto it = d->fds.find(fd);
-    return (it != d->fds.end()) ? it->second.get() : nullptr;
+static std::shared_ptr<DirState> acquire_dir(DingoInstance* d, uint64_t dh) {
+    std::lock_guard<std::mutex> lk(d->dh_mu);
+    auto it = d->dirs.find(dh);
+    return it != d->dirs.end() ? it->second : nullptr;
 }
 
-// Look up a DirState; returns nullptr if dh is not open.
-static DirState* get_dir(DingoInstance* d, uint64_t dh) {
-    auto it = d->dirs.find(dh);
-    return (it != d->dirs.end()) ? it->second.get() : nullptr;
+static int release_dir(DingoInstance* d, const std::shared_ptr<DirState>& ds) {
+    {
+        std::lock_guard<std::mutex> lk(ds->mu);
+        ds->closed = true;
+    }
+    return to_err(d->client.ReleaseDir(ds->ino, ds->fh));
 }
 
 // Scatter-gather copy from a DataBuffer into a flat caller buffer.
@@ -386,8 +560,39 @@ int dingofs_mount_nolog(uintptr_t h,
 
 int dingofs_umount(uintptr_t h) {
     if (!h) return -EINVAL;
-    Status s = inst(h)->client.Stop();
-    return to_err(s);
+    DingoInstance* d = inst(h);
+    int first_error = 0;
+    auto record = [&](int err) {
+        if (first_error == 0) first_error = err;
+    };
+
+    // Detach all handles before waiting so no table lock spans backend calls
+    // and higher shards / directories stop admitting new operations right away.
+    std::vector<std::shared_ptr<FileEntry>> files;
+    for (auto& shard : d->fd_shards) {
+        decltype(shard.fds) fds;
+        {
+            std::unique_lock<std::shared_mutex> lk(shard.mu);
+            fds.swap(shard.fds);
+        }
+        for (auto& [fd, entry] : fds) files.push_back(std::move(entry));
+    }
+
+    decltype(d->dirs) dirs;
+    {
+        std::lock_guard<std::mutex> lk(d->dh_mu);
+        dirs.swap(d->dirs);
+    }
+    for (const auto& entry : files) record(release_file(d, entry));
+    files.clear();
+    {
+        std::lock_guard<std::mutex> lk(d->append_mu);
+        d->append_locks.clear();
+    }
+    for (const auto& [dh, ds] : dirs) record(release_dir(d, ds));
+
+    record(to_err(d->client.Stop()));
+    return first_error;
 }
 
 // ============================================================================
@@ -405,40 +610,76 @@ int dingofs_open(uintptr_t h, const char* path, int flags, mode_t mode) {
         // Create or open: resolve parent, then call Create().
         std::string parent, name;
         split_path(path, &parent, &name);
+        if (name.empty()) return -EISDIR;
         Ino parent_ino;
         int r = lookup_path(&d->client, parent, &parent_ino);
         if (r < 0) return r;
 
         uid_t uid = ::getuid();
         gid_t gid = ::getgid();
-        Attr attr{};
-        Status s = d->client.Create(parent_ino, name,
-                                    uid, gid, mode, flags,
-                                    &fh, &attr);
-        if (!s.ok()) return to_err(s);
-        ino = attr.ino;
+        for (int attempt = 0; attempt < kMaxOpenRetries; ++attempt) {
+            Attr attr{};
+            Status s = d->client.Create(parent_ino, name, uid, gid, mode,
+                                        flags, &fh, &attr);
+            if (s.ok()) {
+                ino = attr.ino;
+                break;
+            }
+            if ((flags & O_EXCL) || (!s.IsExist() && !s.IsNoSpace())) {
+                return to_err(s);
+            }
+
+            // Quota checks can precede the existence check. An unlink can
+            // also remove the target before either Lookup or Open.
+            Attr existing{};
+            Status ls = d->client.Lookup(parent_ino, name, &existing);
+            if (ls.ToSysErrNo() == ENOENT) {
+                if (s.IsNoSpace()) return to_err(s);
+                if (attempt + 1 < kMaxOpenRetries) continue;
+                return -ENOENT;
+            }
+            if (!ls.ok()) return to_err(ls);
+            if (is_directory_attr(existing)) return -EISDIR;
+
+            ino = existing.ino;
+            Status os = d->client.Open(ino, flags & ~O_CREAT, &fh);
+            if (os.ok()) break;
+            if (os.ToSysErrNo() == ENOENT && attempt + 1 < kMaxOpenRetries) {
+                continue;
+            }
+            return to_err(os);
+        }
     } else {
         // Open existing file: resolve path, then Open().
-        int r = lookup_path(&d->client, path, &ino);
+        Attr existing{};
+        int r = lookup_path(&d->client, path, &ino, &existing);
         if (r < 0) return r;
+        if ((flags & (O_WRONLY | O_RDWR | O_TRUNC)) &&
+            is_directory_attr(existing)) {
+            return -EISDIR;
+        }
         Status s = d->client.Open(ino, flags, &fh);
         if (!s.ok()) return to_err(s);
     }
 
-    std::lock_guard<std::mutex> lk(d->fd_mu);
-    return alloc_fd(d, ino, fh, flags);
+    std::shared_ptr<InodeAppendLock> append_lock;
+    if ((flags & O_APPEND) && ((flags & O_ACCMODE) != O_RDONLY)) {
+        append_lock = get_or_create_append_lock(d, ino);
+    }
+    int fd = alloc_fd(d, ino, fh, flags, std::move(append_lock));
+    if (fd < 0) {
+        d->client.Release(ino, fh);
+        return fd;
+    }
+    return fd;
 }
 
 ssize_t dingofs_read(uintptr_t h, int fd, void* buf, size_t count) {
     if (!h || !buf) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
 
     std::lock_guard<std::mutex> fe_lk(fe->mu);
 
@@ -459,18 +700,16 @@ ssize_t dingofs_write(uintptr_t h, int fd,
     if (!h || !buf) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
 
     std::lock_guard<std::mutex> fe_lk(fe->mu);
+    std::unique_lock<std::mutex> inode_lk;
 
-    // Append mode: always write at the current end of file.
+    // Append mode: serialize GetAttr + Write per inode within this instance.
     uint64_t write_offset = static_cast<uint64_t>(fe->offset);
-    if (fe->flags & O_APPEND) {
+    if (fe->append_lock) {
+        inode_lk = std::unique_lock<std::mutex>(fe->append_lock->mu);
         Attr attr{};
         Status gs = d->client.GetAttr(fe->ino, &attr);
         if (!gs.ok()) return to_err(gs);
@@ -492,12 +731,8 @@ ssize_t dingofs_pread(uintptr_t h, int fd,
     if (!h || !buf) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
     // pread does not modify the file offset — no fe->mu needed for offset.
 
     DataBuffer data_buf;
@@ -515,12 +750,8 @@ ssize_t dingofs_pwrite(uintptr_t h, int fd,
     if (!h || !buf) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
     // pwrite does not modify the file offset — no fe->mu needed for offset.
 
     uint64_t wsize = 0;
@@ -536,12 +767,8 @@ off_t dingofs_lseek(uintptr_t h, int fd, off_t offset, int whence) {
     if (!h) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
 
     std::lock_guard<std::mutex> fe_lk(fe->mu);
 
@@ -568,12 +795,8 @@ int dingofs_flush(uintptr_t h, int fd) {
     if (!h) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
     return to_err(d->client.Flush(fe->ino, fe->fh));
 }
 
@@ -581,12 +804,8 @@ int dingofs_fsync(uintptr_t h, int fd, int datasync) {
     if (!h) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
     return to_err(d->client.Fsync(fe->ino, datasync, fe->fh));
 }
 
@@ -594,31 +813,25 @@ int dingofs_close(uintptr_t h, int fd) {
     if (!h) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    std::unique_ptr<FileEntry> entry;
+    if (fd < 3) return -EBADF;
+    std::shared_ptr<FileEntry> entry;
     {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        auto it = d->fds.find(fd);
-        if (it == d->fds.end()) return -EBADF;
+        auto& shard = fd_shard(d, fd);
+        std::unique_lock<std::shared_mutex> lk(shard.mu);
+        auto it = shard.fds.find(fd);
+        if (it == shard.fds.end()) return -EBADF;
         entry = std::move(it->second);
-        d->fds.erase(it);
+        shard.fds.erase(it);
     }
-
-    // Flush then release outside the fd table lock.
-    Status fs = d->client.Flush(entry->ino, entry->fh);
-    d->client.Release(entry->ino, entry->fh);  // best-effort
-    return to_err(fs);
+    return release_file(d, entry);
 }
 
 int dingofs_ftruncate(uintptr_t h, int fd, off_t length) {
     if (!h || length < 0) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
 
     Attr in_attr{};
     in_attr.length = static_cast<uint64_t>(length);
@@ -658,12 +871,8 @@ int dingofs_fstat(uintptr_t h, int fd, struct stat* st) {
     if (!h || !st) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    FileEntry* fe;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        fe = get_file(d, fd);
-        if (!fe) return -EBADF;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
 
     Attr attr{};
     Status s = d->client.GetAttr(fe->ino, &attr);
@@ -865,12 +1074,10 @@ int dingofs_readdir(uintptr_t h, uint64_t dh,
     if (!h || !buf || count <= 0) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    DirState* ds;
-    {
-        std::lock_guard<std::mutex> lk(d->dh_mu);
-        ds = get_dir(d, dh);
-        if (!ds) return -EBADF;
-    }
+    auto ds = acquire_dir(d, dh);
+    if (!ds) return -EBADF;
+    std::lock_guard<std::mutex> lk(ds->mu);
+    if (ds->closed) return -EBADF;
 
     // Fill from the internal buffer first; refetch when empty.
     if (ds->buf.empty() && !ds->exhausted) {
@@ -914,7 +1121,7 @@ int dingofs_closedir(uintptr_t h, uint64_t dh) {
     if (!h) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    std::unique_ptr<DirState> ds_ptr;
+    std::shared_ptr<DirState> ds_ptr;
     {
         std::lock_guard<std::mutex> lk(d->dh_mu);
         auto it = d->dirs.find(dh);
@@ -923,7 +1130,7 @@ int dingofs_closedir(uintptr_t h, uint64_t dh) {
         d->dirs.erase(it);
     }
 
-    return to_err(d->client.ReleaseDir(ds_ptr->ino, ds_ptr->fh));
+    return release_dir(d, ds_ptr);
 }
 
 // ============================================================================
@@ -1097,13 +1304,8 @@ int dingofs_ioctl(uintptr_t h, int fd, unsigned int cmd, void* arg) {
     if (!h || !arg) return -EINVAL;
     DingoInstance* d = inst(h);
 
-    Ino ino;
-    {
-        std::lock_guard<std::mutex> lk(d->fd_mu);
-        auto it = d->fds.find(fd);
-        if (it == d->fds.end()) return -EBADF;
-        ino = it->second->ino;
-    }
+    auto fe = acquire_file(d, fd);
+    if (!fe) return -EBADF;
 
     // Decode direction and size from the cmd encoding (_IOC_DIR / _IOC_SIZE).
     //   bits 31:30 — direction: 0=none, 1=write(user→kernel), 2=read(kernel→user)
@@ -1117,6 +1319,6 @@ int dingofs_ioctl(uintptr_t h, int fd, unsigned int cmd, void* arg) {
     size_t      out_bufsz = (dir & 2u) ? size : 0;
 
     uint32_t uid = static_cast<uint32_t>(getuid());
-    return to_err(d->client.Ioctl(ino, uid, cmd, 0,
+    return to_err(d->client.Ioctl(fe->ino, uid, cmd, 0,
                                   in_buf, in_bufsz, out_buf, out_bufsz));
 }
