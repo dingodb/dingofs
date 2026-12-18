@@ -33,6 +33,7 @@ target_link_libraries(test_blockcache
   $<TARGET_OBJECTS:test_blockcache_base>
   $<TARGET_OBJECTS:test_blockcache_common>
   $<TARGET_OBJECTS:test_blockcache_core>
+  $<TARGET_OBJECTS:test_blockcache_infiniband>
   $<TARGET_OBJECTS:test_blockcache_utils>
 
   blockcache_api
@@ -40,6 +41,8 @@ target_link_libraries(test_blockcache
   blockcache_node
   blockcache_object
   blockcache_remote
+  blockcache_infiniband
+  blockcache_net
   blockcache_store
   blockcache_tier
   blockcache_common
