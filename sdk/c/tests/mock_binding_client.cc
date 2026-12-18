@@ -29,6 +29,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <fcntl.h>
 #include <gflags/gflags.h>
 #include <map>
 #include <memory>
@@ -65,7 +66,7 @@ namespace {
 std::mutex mu;
 std::condition_variable cv;
 std::set<std::string> paused;
-std::map<std::string, Status> failures;
+std::multimap<std::string, Status> failures;
 std::vector<std::string> calls;
 
 Status Call(const char* name) {
@@ -123,12 +124,16 @@ std::vector<std::string> Calls() {
     return calls;
 }
 
-void FailNext(const char* name, int error) {
+void FailNext(const char* name, Status status) {
     std::lock_guard<std::mutex> lk(mu);
+    failures.emplace(name, std::move(status));
+}
+
+void FailNext(const char* name, int error) {
     if (error == ENOSPC) {
-        failures[name] = Status::NoSpace(name);
+        FailNext(name, Status::NoSpace(name));
     } else if (error == EIO) {
-        failures[name] = Status::IoError(name);
+        FailNext(name, Status::IoError(name));
     } else {
         throw std::invalid_argument("unsupported mock errno");
     }
@@ -165,12 +170,8 @@ struct MockFS {
 
         // Create the root inode.
         INode root;
-        root.attr.ino   = 1;
-        root.attr.mode  = S_IFDIR | 0755;
-        root.attr.nlink = 2;
-        root.attr.uid   = 0;
-        root.attr.gid   = 0;
-        inodes[1]       = root;
+        root.attr = make_attr(1, S_IFDIR | 0755);
+        inodes[1] = root;
     }
 
     Ino alloc_ino() { return next_ino++; }
@@ -182,6 +183,8 @@ struct MockFS {
         Attr a{};
         a.ino    = ino;
         a.mode   = mode;
+        a.type   = S_ISDIR(mode) ? dingofs::FileType::kDirectory
+                                 : dingofs::FileType::kFile;
         a.nlink  = S_ISDIR(mode) ? 2 : 1;
         a.uid    = uid;
         a.gid    = gid;
@@ -225,6 +228,9 @@ Status BindingClient::StatFs(Ino, FsStat* fs_stat) {
 }
 
 Status BindingClient::Lookup(Ino parent, const std::string& name, Attr* attr) {
+    mock::Completion call("Lookup");
+    if (!call.status.ok()) return call.status;
+
     std::lock_guard<std::mutex> lk(g_fs.mu);
     auto pit = g_fs.inodes.find(parent);
     if (pit == g_fs.inodes.end()) return Status::NotExist("parent not found");
@@ -345,23 +351,22 @@ Status BindingClient::ReleaseDir(Ino, uint64_t) {
 Status BindingClient::Create(Ino parent, const std::string& name,
                              uint32_t uid, uint32_t gid, uint32_t mode,
                              int /*flags*/, uint64_t* fh, Attr* attr) {
+    mock::Completion call("Create");
+    if (!call.status.ok()) return call.status;
+
     std::lock_guard<std::mutex> lk(g_fs.mu);
     auto pit = g_fs.inodes.find(parent);
     if (pit == g_fs.inodes.end()) return Status::NotExist("parent not found");
 
-    Ino ino;
-    if (pit->second.children.count(name)) {
-        // Overwrite (O_TRUNC semantics).
-        ino = pit->second.children[name];
-        g_fs.inodes[ino].data.clear();
-        g_fs.inodes[ino].attr.length = 0;
-    } else {
-        ino = g_fs.alloc_ino();
-        INode nd;
-        nd.attr = g_fs.make_attr(ino, S_IFREG | (mode & 07777), uid, gid);
-        pit->second.children[name] = ino;
-        g_fs.inodes[ino] = nd;
+    if (pit->second.children.find(name) != pit->second.children.end()) {
+        return Status::Exist("already exists");
     }
+
+    Ino ino = g_fs.alloc_ino();
+    INode nd;
+    nd.attr = g_fs.make_attr(ino, S_IFREG | (mode & 07777), uid, gid);
+    pit->second.children[name] = ino;
+    g_fs.inodes[ino] = nd;
 
     *fh   = g_fs.alloc_fh();
     *attr = g_fs.inodes[ino].attr;
@@ -376,9 +381,17 @@ Status BindingClient::MkNod(Ino parent, const std::string& name,
     return Create(parent, name, uid, gid, mode, 0, &fh, attr);
 }
 
-Status BindingClient::Open(Ino ino, int /*flags*/, uint64_t* fh) {
+Status BindingClient::Open(Ino ino, int flags, uint64_t* fh) {
+    mock::Completion call("Open");
+    if (!call.status.ok()) return call.status;
+
     std::lock_guard<std::mutex> lk(g_fs.mu);
-    if (!g_fs.inodes.count(ino)) return Status::NotExist("not found");
+    auto it = g_fs.inodes.find(ino);
+    if (it == g_fs.inodes.end()) return Status::NotExist("not found");
+    if (flags & O_TRUNC) {
+        it->second.data.clear();
+        it->second.attr.length = 0;
+    }
     *fh = g_fs.alloc_fh();
     return Status::OK();
 }
@@ -416,6 +429,10 @@ Status BindingClient::Write(Ino ino, const char* buf, uint64_t size,
     std::lock_guard<std::mutex> lk(g_fs.mu);
     auto it = g_fs.inodes.find(ino);
     if (it == g_fs.inodes.end()) return Status::NotExist("not found");
+    if (size == 0) {
+        *out_wsize = 0;
+        return Status::OK();
+    }
 
     INode& nd = it->second;
     size_t end = static_cast<size_t>(offset + size);

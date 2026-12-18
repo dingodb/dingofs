@@ -38,8 +38,11 @@ Typical usage::
     client.stop()
 """
 
+import errno
 import os
+import stat
 import threading
+import weakref
 from typing import List, Optional
 
 try:
@@ -89,10 +92,11 @@ except ModuleNotFoundError:
 
 from .config import Config
 from .exceptions import DingofsError
-from .file import DingoFile
+from .file import DingoFile, _InodeAppendLock
 
 # Root inode number (kRootIno = 1 in meta.h)
 _ROOT_INO: int = 1
+_MAX_OPEN_RETRIES = 8
 
 # Mode string → os flags mapping
 _MODE_MAP = {
@@ -118,6 +122,10 @@ def _raise_if_error(s) -> None:
     """Raise :class:`DingofsError` when *s* is not OK."""
     if not s.ok():
         raise DingofsError(s.ToSysErrNo(), s.ToString())
+
+
+def _is_dir(attr) -> bool:
+    return stat.S_ISDIR(getattr(attr, "mode", 0))
 
 
 class ScandirIterator:
@@ -227,6 +235,10 @@ class Client:
 
     def __init__(self) -> None:
         self._core: Optional[BindingClient] = None
+        self._append_locks_lock = threading.Lock()
+        self._append_locks: weakref.WeakValueDictionary = (
+            weakref.WeakValueDictionary()
+        )
 
     # ------------------------------------------------------------------
     # Construction helpers
@@ -280,11 +292,15 @@ class Client:
         Raises:
             DingofsError: if unmounting fails.
         """
-        if self._core is None:
-            return
-        s = self._core.Stop()
-        self._core = None
-        _raise_if_error(s)
+        try:
+            if self._core is None:
+                return
+            s = self._core.Stop()
+            self._core = None
+            _raise_if_error(s)
+        finally:
+            with self._append_locks_lock:
+                self._append_locks.clear()
 
     # ------------------------------------------------------------------
     # Filesystem stats
@@ -444,7 +460,6 @@ class Client:
             topdown: If True (default), yield parent before children;
                      if False, yield children before parent.
         """
-        import stat as _stat
         try:
             entries = self.listdir(top)
         except DingofsError:
@@ -454,7 +469,7 @@ class Client:
         for entry in entries:
             if entry.name in (".", ".."):
                 continue
-            if _stat.S_ISDIR(entry.attr.mode):
+            if _is_dir(entry.attr):
                 dirnames.append(entry.name)
             else:
                 filenames.append(entry.name)
@@ -472,6 +487,14 @@ class Client:
     # File operations
     # ------------------------------------------------------------------
 
+    def _get_append_lock(self, ino: int) -> _InodeAppendLock:
+        with self._append_locks_lock:
+            lock = self._append_locks.get(ino)
+            if lock is None:
+                lock = _InodeAppendLock()
+                self._append_locks[ino] = lock
+            return lock
+
     def open(self, path: str, mode: str = "rb") -> DingoFile:
         """Open or create a file and return a :class:`DingoFile` object.
 
@@ -485,22 +508,62 @@ class Client:
         if mode not in _MODE_MAP:
             raise ValueError(f"invalid mode {mode!r}")
         flags = _MODE_MAP[mode]
-        uid, gid = _ugid()
 
         if flags & os.O_CREAT:
+            if os.path.normpath(path) == "/":
+                raise DingofsError(errno.EISDIR, f"is a directory: {path}")
             parent_path, name = _split(path)
             parent_ino = self._lookup(parent_path)
-            s, fh, attr = self._core.Create(
-                parent_ino, name, uid, gid, 0o644, flags
-            )
-            _raise_if_error(s)
-            ino = attr.ino
+            uid, gid = _ugid()
+            for attempt in range(_MAX_OPEN_RETRIES):
+                s, fh, attr = self._core.Create(
+                    parent_ino, name, uid, gid, 0o644, flags
+                )
+                if s.ok():
+                    ino = attr.ino
+                    break
+
+                create_errno = s.ToSysErrNo()
+                if flags & os.O_EXCL or create_errno not in (
+                    errno.EEXIST, errno.ENOSPC
+                ):
+                    _raise_if_error(s)
+
+                # An unlink can race either Lookup or Open. A full filesystem
+                # can still open an existing file, but cannot create a new one.
+                can_retry = attempt + 1 < _MAX_OPEN_RETRIES
+                ls, existing = self._core.Lookup(parent_ino, name)
+                if ls.ToSysErrNo() == errno.ENOENT:
+                    if create_errno == errno.ENOSPC:
+                        _raise_if_error(s)
+                    if can_retry:
+                        continue
+                _raise_if_error(ls)
+                if _is_dir(existing):
+                    raise DingofsError(errno.EISDIR, f"is a directory: {path}")
+
+                ino = existing.ino
+                s, fh = self._core.Open(ino, flags & ~os.O_CREAT)
+                if s.ok():
+                    break
+                if s.ToSysErrNo() == errno.ENOENT and can_retry:
+                    continue
+                _raise_if_error(s)
         else:
-            ino = self._lookup(path)
+            ino, existing = self._lookup_attr(path)
+            if flags & (os.O_WRONLY | os.O_RDWR | os.O_TRUNC) and (
+                existing is None or _is_dir(existing)
+            ):
+                raise DingofsError(errno.EISDIR, f"is a directory: {path}")
             s, fh = self._core.Open(ino, flags)
             _raise_if_error(s)
 
-        return DingoFile(self._core, ino, fh, path, mode)
+        append_lock = None
+        if (flags & os.O_APPEND) and ((flags & os.O_ACCMODE) != os.O_RDONLY):
+            append_lock = self._get_append_lock(ino)
+        return DingoFile(
+            self._core, ino, fh, path, mode, _append_lock=append_lock
+        )
 
     def mknod(self, path: str, mode: int, dev: int = 0) -> "Attr":
         """Create a file node.
@@ -684,23 +747,21 @@ class Client:
     # ------------------------------------------------------------------
 
     def _lookup(self, path: str) -> int:
-        """Resolve *path* to an inode number.
+        """Resolve *path* to an inode number."""
+        return self._lookup_attr(path)[0]
 
-        Walks path components left-to-right using ``BindingClient.Lookup``.
-
-        Raises:
-            DingofsError: if any path component cannot be resolved.
-        """
+    def _lookup_attr(self, path: str):
+        """Return the inode and final Lookup attributes (None for root)."""
         path = os.path.normpath(path)
         if path == "/":
-            return _ROOT_INO
+            return _ROOT_INO, None
 
         current_ino = _ROOT_INO
         for part in path.lstrip("/").split("/"):
             s, attr = self._core.Lookup(current_ino, part)
             _raise_if_error(s)
             current_ino = attr.ino
-        return current_ino
+        return current_ino, attr
 
 # ------------------------------------------------------------------
 # Module-level helpers
