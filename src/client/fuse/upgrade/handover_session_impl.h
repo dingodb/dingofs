@@ -37,6 +37,7 @@ class HandoverSessionImpl : public HandoverSession {
   void PauseReceive() override;
   void ResumeReceive() override;
   int WaitDrained(uint32_t timeout_ms) override;
+  bool IsExited() const override;
   void Exit() override;
 
  private:

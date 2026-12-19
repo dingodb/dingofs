@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <fstream>
 #include <future>
@@ -27,15 +28,14 @@
 
 #include "butil/files/scoped_file.h"
 #include "butil/files/scoped_temp_dir.h"
+#include "client/fuse/fuse_common.h"
 #include "client/fuse/upgrade/handover_client.h"
 #include "client/fuse/upgrade/handover_controller.h"
 #include "client/fuse/upgrade/handover_server.h"
 #include "client/fuse/upgrade/state_store.h"
 #include "common/const.h"
-#include "utils/scoped_cleanup.h"
-
-#define FUSE_USE_VERSION 317
 #include "fuse_lowlevel.h"
+#include "utils/scoped_cleanup.h"
 
 namespace dingofs {
 namespace client {
@@ -61,6 +61,9 @@ class HandoverClientTest : public ::testing::Test {
  protected:
   void SetUp() override {
     ASSERT_TRUE(mount_.CreateUniqueTempDir());
+    init_.mem = init_data_.data();
+    init_.size = init_.mem_size = init_data_.size();
+    socket_path_ = mount_.path().Append("handover.sock").value();
     received_.mem = buffer_;
     received_.mem_size = sizeof(buffer_);
   }
@@ -82,14 +85,9 @@ class HandoverClientTest : public ::testing::Test {
   }
 
   void RunHandover() {
-    const auto socket_path = mount_.path().Append("handover.sock").value();
-    ASSERT_NO_FATAL_FAILURE(WriteStats(socket_path));
+    ASSERT_NO_FATAL_FAILURE(WriteStats(socket_path_));
     butil::ScopedFD dev_fd(open("/dev/null", O_RDONLY));
     ASSERT_GE(dev_fd.get(), 0);
-    struct fuse_buf init {};
-    init.mem = init_data_.data();
-    init.size = init_data_.size();
-    init.mem_size = init.size;
 
     struct sigaction action {};
     struct sigaction previous_action;
@@ -103,7 +101,7 @@ class HandoverClientTest : public ::testing::Test {
     std::future<int> takeover;
     {
       HandoverServer server(
-          socket_path, [&]() { return dev_fd.get(); }, &init);
+          socket_path_, [&]() { return dev_fd.get(); }, &init_);
       HandoverOptions options;
       options.mountpoint = mount_.path().value();
       options.statfs_interval_ms = 10;
@@ -127,6 +125,8 @@ class HandoverClientTest : public ::testing::Test {
   butil::ScopedTempDir mount_;
   FakeHandoverSession session_;
   std::string init_data_{"FUSE\0INIT", 9};
+  struct fuse_buf init_ {};
+  std::string socket_path_;
   char buffer_[128]{};
   struct fuse_buf received_ {};
   butil::ScopedFD fuse_fd_;
@@ -148,15 +148,62 @@ TEST_F(HandoverClientTest, TakeOverSucceedsOverUdsWithoutSighup) {
   ASSERT_EQ(received_.size, init_data_.size());
   EXPECT_EQ(std::string(buffer_, received_.size), init_data_);
   EXPECT_TRUE(session_.exited);
+  EXPECT_EQ(UpgradeStateStore::GetInstance().GetOldFusePid(), getpid());
   EXPECT_EQ(sighup_count.load(), 0u);
 }
 
 TEST_F(HandoverClientTest, TakeOverReturnsErrorOnNack) {
+  auto& store = UpgradeStateStore::GetInstance();
+  store.SetOldFusePid(-1);
   session_.drain_result = -1;
   ASSERT_NO_FATAL_FAILURE(RunHandover());
+  EXPECT_EQ(store.GetOldFusePid(), -1);
   EXPECT_EQ(fuse_fd_.get(), -1);
   EXPECT_TRUE(session_.resumed);
   EXPECT_FALSE(session_.exited);
+}
+
+TEST_F(HandoverClientTest, CancelDuringFindOldPidRetryReturnsQuickly) {
+  // An invalid pid should keep discovery retryable until cancellation.
+  std::ofstream stats(mount_.path().Append(kStatsName).value());
+  stats << "pid : 42x\n";
+  stats.close();
+  ASSERT_TRUE(stats.good());
+  int checks = 0;
+  HandoverClient client([&] { return ++checks >= 3; });
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(client.TakeOver(mount_.path().value(), &received_), -1);
+  EXPECT_EQ(errno, ECANCELED);
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(1));
+}
+
+TEST_F(HandoverClientTest, CancelAfterFdBeforePrepareClosesFdsAndSkipsPrepare) {
+  ASSERT_NO_FATAL_FAILURE(WriteStats(socket_path_));
+  int pipefd[2];
+  ASSERT_EQ(pipe2(pipefd, O_NONBLOCK), 0);
+  butil::ScopedFD reader(pipefd[0]);
+  butil::ScopedFD writer(pipefd[1]);
+  std::promise<bool> prepared;
+  HandoverServer server(
+      socket_path_, [&] { return writer.get(); }, &init_);
+  server.SetOnHandoverReady([&] {
+    bool sent = server.WaitHandoverPrepare();
+    if (sent) server.NotifyHandoverAbort();
+    prepared.set_value(sent);
+  });
+  server.Start();
+  HandoverClient client([&] { return received_.size > 0; });
+  EXPECT_EQ(client.TakeOver(mount_.path().value(), &received_), -1);
+  EXPECT_EQ(errno, ECANCELED);
+  EXPECT_EQ(received_.size, init_data_.size());
+  auto result = prepared.get_future();
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(2)),
+            std::future_status::ready);
+  EXPECT_FALSE(result.get());
+  server.Stop();
+  writer.reset();
+  char byte;
+  EXPECT_EQ(read(reader.get(), &byte, 1), 0);
 }
 
 }  // namespace

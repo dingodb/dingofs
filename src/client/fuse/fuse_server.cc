@@ -17,6 +17,7 @@
 #include "client/fuse/fuse_server.h"
 
 #include <brpc/reloadable_flags.h>
+#include <fcntl.h>
 
 #include <cerrno>
 #include <cstdlib>
@@ -107,11 +108,7 @@ int FuseServer::Init(const std::string& program_name,
 }
 
 FuseServer::~FuseServer() {
-  unlink(fd_comm_file_.c_str());
-
-  // Join the accept loop before stopping the controller it can wake.
-  if (handover_server_) handover_server_->Stop();
-  if (handover_controller_) handover_controller_->Stop();
+  StopHandover();
 
   FreeFuseInitBuf();
   fuse_opt_free_args(&args_);
@@ -197,28 +194,20 @@ int FuseServer::SessionMount() {
   LOG(INFO) << fmt::format("Begin to mount fs {} to {}.",
                            mount_option_->fs_name, mountpoint);
 
+  butil::ScopedFD fuse_fd;
   if (CanShutdownGracefully(mountpoint)) {
     // Take over the mount from the old dingo-client: receive its /dev/fuse fd
     // (and INIT message into init_fbuf_) and run the handover handshake.
-    HandoverClient client;
-    int fuse_fd = client.TakeOver(mountpoint, &init_fbuf_);
-    if (fuse_fd <= 2) {
+    HandoverClient client([this]() {
+      return session_ != nullptr && fuse_session_exited(session_) != 0;
+    });
+    fuse_fd.reset(client.TakeOver(mountpoint, &init_fbuf_));
+    if (fuse_fd.get() <= 2) {
       LOG(ERROR) << "smooth upgrade failed, can't mount on: " << mountpoint;
       return 1;
     }
-    LOG(INFO) << "old dingo-client is already shutdown";
-    // new fuse processes
-    UpgradeStateStore::GetInstance().UpdateFuseState(
-        FuseUpgradeState::kFuseUpgradeNew);
-
-    // Reuse the received /dev/fuse fd: mounting on /dev/fd/N attaches to the
-    // existing kernel mount instead of creating a new one. OWNERSHIP: on a
-    // successful fuse_session_mount below, libfuse adopts this fd as se->fd
-    // (fuse_lowlevel.c: `se->fd = fd`, no dup) and closes it in
-    // fuse_session_destroy. So FuseServer must NOT close it (would
-    // double-close) nor hold it past mount. (On mount failure the process
-    // aborts, so the fd leaks only in a terminal path.)
-    mountpoint = absl::StrFormat("/dev/fd/%d", fuse_fd);
+    // libfuse adopts the descriptor directly on successful /dev/fd/N mount.
+    mountpoint = absl::StrFormat("/dev/fd/%d", fuse_fd.get());
   }
 
   LOG(INFO) << "start mount on: " << mountpoint;
@@ -227,6 +216,14 @@ int FuseServer::SessionMount() {
     return 1;
   }
 
+  if (fuse_fd.is_valid()) {
+    CHECK_EQ(fuse_fd.release(), GetDevFd());
+    mount_origin_ = MountOrigin::kAdopted;
+    UpgradeStateStore::GetInstance().UpdateFuseState(
+        FuseUpgradeState::kFuseUpgradeNew);
+  } else {
+    mount_origin_ = MountOrigin::kFresh;
+  }
   return 0;
 }
 
@@ -296,11 +293,6 @@ int FuseServer::SessionLoop() {
 }
 
 int FuseServer::Serve() {
-  // export fd_comm_path value for new dingo-client use
-  ExportMetrics(kFdCommPathKey, fd_comm_file_);
-  hotupgrade_protocol_metrics_.set_value(1);
-  hotupgrade_protocol_metrics_.expose_as("dingo", "hotupgrade_protocol_version");
-
   LOG(INFO) << fmt::format(
       "dingo-client start loop, singlethread={} max_threads={}.",
       FLAGS_fuse_use_single_thread, FLAGS_fuse_max_threads);
@@ -310,10 +302,16 @@ int FuseServer::Serve() {
     return 1;
   }
 
-  // Start the handover endpoint only AFTER the INIT message is saved, so a new
-  // process can never connect and receive an empty INIT. (init_fbuf_ is already
-  // filled by the upgrade-takeover path for the new process.)
-  handover_server_->Start();
+  // Controlled drain requires the multithreaded libfuse loop.
+  if (FLAGS_fuse_use_single_thread) {
+    LOG(INFO) << "hot-upgrade disabled in single-thread mode";
+  } else {
+    handover_server_->Start();
+    ExportMetrics(kFdCommPathKey, fd_comm_file_);
+    hotupgrade_protocol_metrics_.set_value(1);
+    hotupgrade_protocol_metrics_.expose_as("dingo",
+                                           "hotupgrade_protocol_version");
+  }
 
   /* Block until ctrl+c or fusermount -u */
   int ret = SessionLoop();
@@ -322,41 +320,50 @@ int FuseServer::Serve() {
   return ret;
 }
 
-void FuseServer::SessionUnmount() {
-  auto fuse_state = UpgradeStateStore::GetInstance().GetFuseState();
+void FuseServer::StopHandover() {
+  // Stop and TryBeginCheckpoint arbitrate under the server mutex. Keep a
+  // prepared peer alive until the controller finishes its reply.
+  if (handover_server_) handover_server_->Stop();
+  if (handover_controller_) handover_controller_->Stop();
+  if (handover_server_) handover_server_->FinishStop();
+}
 
-  if (fuse_state == FuseUpgradeState::kFuseUpgradeOld) {
-    LOG(INFO)
-        << "during the smooth upgrade process, the filesystem not unmounted";
+void FuseServer::SessionUnmount() {
+  StopHandover();
+  if (UpgradeStateStore::GetInstance().GetFuseState() ==
+      FuseUpgradeState::kFuseUpgradeOld) {
+    LOG(INFO) << "leaving transferred mount in place";
     return;
   }
 
-  if (fuse_state == FuseUpgradeState::kFuseUpgradeNew) {
-    // After smooth upgrade, fuse session will be umount by
-    // DingoSessionUnmount instead of fuse_session_unmount because
-    // session_->mountpoint is nullptr
-    LOG(INFO) << "use DingoSessionUnmount";
-    DingoSessionUnmount(mount_option_->mount_point, GetDevFd());
-  } else {
-    LOG(INFO) << "use fuse_session_unmount";
+  if (mount_origin_ == MountOrigin::kAdopted) {
+    // Keep the connection observable across the potentially long flush in
+    // FuseOpDestroy. If duplication fails we can only probe before destroy.
+    const int fd = GetDevFd();
+    adopted_probe_fd_.reset(fcntl(fd, F_DUPFD_CLOEXEC, 3));
+    pending_adopted_unmount_ =
+        adopted_probe_fd_.is_valid() || !IsFuseDevAborted(fd);
+  } else if (mount_origin_ == MountOrigin::kFresh) {
     fuse_session_unmount(session_);
   }
 }
 
 void FuseServer::DestroySession() {
-  LOG(INFO) << "destroy dingo-client session.";
-
-  // Stop the handover threads BEFORE destroying the session. The controller
-  // drives the session (pause/resume/wait_drained/exit) and may still be mid
-  // handover -- e.g. an external SIGTERM/SIGINT exits the loop while a drain is
-  // in flight. Joining it here guarantees it never touches a freed session.
-  // Stop is idempotent, so the dtor's later Stop is a no-op.
-  if (handover_server_) handover_server_->Stop();
-  if (handover_controller_) handover_controller_->Stop();
-
+  // A second termination signal must not interrupt an in-flight checkpoint.
+  StopHandover();
   if (session_ != nullptr) {
     fuse_remove_signal_handlers(session_);
     fuse_session_destroy(session_);
+    session_ = nullptr;
+  }
+
+  if (pending_adopted_unmount_) {
+    pending_adopted_unmount_ = false;
+    const bool aborted = adopted_probe_fd_.is_valid() &&
+                         IsFuseDevAborted(adopted_probe_fd_.get());
+    // Release the final device reference before detaching the pathname.
+    adopted_probe_fd_.reset();
+    if (!aborted) DingoSessionUnmount(mount_option_->mount_point);
   }
 }
 
