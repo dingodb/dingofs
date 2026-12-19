@@ -30,6 +30,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <charconv>
 #include <csignal>
 #include <cstddef>
 #include <fstream>
@@ -38,6 +40,7 @@
 #include "common/const.h"
 #include "common/types.h"
 #include "fuse3/fuse_opt.h"
+#include "glog/logging.h"
 #include "utils/string.h"
 
 using dingofs::utils::TrimChars;
@@ -108,36 +111,32 @@ inline std::unordered_map<std::string, std::string> LoadDingoRunTimeData(
   return result;
 }
 
-/**
- * Get dingo-client pid from .stats file.
- * Returns pid, -1 on error.
- *
- * @param filename path of .stats file
- */
-inline int GetDingoFusePid(const std::string& filename) {
-  auto runtime_data = LoadDingoRunTimeData(filename);
-  auto it = runtime_data.find("pid");
-  if (it != runtime_data.end()) {
-    return std::stoi(it->second);
+// Both fields must describe the same generation of the mount.
+inline int LoadDingoHandoverInfo(const std::string& filename,
+                                 std::string* comm_path) {
+  const auto data = LoadDingoRunTimeData(filename);
+  if (comm_path) {
+    const auto path = data.find(kFdCommPathKey);
+    *comm_path = path == data.end() ? "" : TrimChars(path->second, "\"");
   }
 
-  return -1;
+  const auto it = data.find("pid");
+  if (it == data.end()) return -1;
+  const auto& value = it->second;
+  const char* end = value.data() + value.size();
+  int pid = 0;
+  const auto result = std::from_chars(value.data(), end, pid);
+  return result.ec == std::errc{} && result.ptr == end && pid > 0 ? pid : -1;
 }
 
-/**
- * Get dingo-client unix domain socket file from .stats file.
- * Returns filename, "" on error.
- *
- * @param filename path of .stats file
- */
-inline std::string GetFdCommFileName(const std::string& filename) {
-  auto runtime_data = LoadDingoRunTimeData(filename);
-  auto it = runtime_data.find(kFdCommPathKey);
-  if (it != runtime_data.end()) {
-    return TrimChars(it->second, "\"");
-  }
+inline int GetDingoFusePid(const std::string& filename) {
+  return LoadDingoHandoverInfo(filename, nullptr);
+}
 
-  return "";
+inline std::string GetFdCommFileName(const std::string& filename) {
+  std::string path;
+  LoadDingoHandoverInfo(filename, &path);
+  return path;
 }
 
 /**
@@ -154,38 +153,23 @@ inline bool CanShutdownGracefully(const std::string& mountpoint) {
   return true;
 }
 
-/**
- * Umount libfuse filesystem after smooth upgrade
- * Returns true,false.
- *
- * @param mountpoint dingo-client mountpoint
- * @param fd file descriptor for /dev/fuse
- */
-inline void DingoSessionUnmount(const std::string& mountpoint, int fd) {
-  int res;
+// Avoid detaching a replacement mount if the original connection is gone
+// or its status cannot be established.
+inline bool IsFuseDevAborted(int fd) {
+  if (fd < 0) return true;
+  pollfd pfd{fd, 0, 0};
+  int rc;
+  do {
+    rc = poll(&pfd, 1, 0);
+  } while (rc < 0 && errno == EINTR);
+  if (rc < 0) return true;
+  return rc == 1 && (pfd.revents & (POLLERR | POLLNVAL));
+}
 
-  if (fd != -1) {
-    struct pollfd pfd;
-
-    pfd.fd = fd;
-    pfd.events = 0;
-    res = poll(&pfd, 1, 0);
-
-    /* Need to close file descriptor, otherwise synchronous umount
-       would recurse into filesystem, and deadlock.
-
-       Caller expects fuse_kern_unmount to close the fd, so close it
-       anyway. */
-    close(fd);
-
-    /* If file poll returns POLLERR on the device file descriptor,
-       then the filesystem is already unmounted or the connection
-       was severed via /sys/fs/fuse/connections/NNN/abort */
-    if (res == 1 && (pfd.revents & POLLERR)) return;
+inline void DingoSessionUnmount(const std::string& mountpoint) {
+  if (umount2(mountpoint.c_str(), MNT_DETACH) != 0) {
+    PLOG(WARNING) << "failed to detach adopted mount " << mountpoint;
   }
-
-  res = umount2(mountpoint.c_str(), 2);
-  if (res == 0) return;
 }
 
 // check process is alive by pid

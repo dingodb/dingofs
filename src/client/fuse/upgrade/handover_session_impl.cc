@@ -38,6 +38,10 @@ int HandoverSessionImpl::WaitDrained(uint32_t timeout_ms) {
   return fuse_session_wait_drained(session_, timeout_ms);
 }
 
+bool HandoverSessionImpl::IsExited() const {
+  return fuse_session_exited(session_) != 0;
+}
+
 void HandoverSessionImpl::Exit() { fuse_session_exit(session_); }
 
 }  // namespace fuse

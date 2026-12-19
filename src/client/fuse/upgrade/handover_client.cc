@@ -17,22 +17,25 @@
 #include "client/fuse/upgrade/handover_client.h"
 
 #include <brpc/reloadable_flags.h>
+#include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <thread>
+#include <utility>
 
 #include "absl/strings/str_format.h"
+#include "butil/files/scoped_file.h"
 #include "client/fuse/fuse_common.h"
 #include "client/fuse/upgrade/handover_channel.h"
 #include "client/fuse/upgrade/state_store.h"
 #include "common/const.h"
 #include "fuse_lowlevel.h"
 #include "glog/logging.h"
-#include "utils/scoped_cleanup.h"
 
 namespace dingofs {
 namespace client {
@@ -49,33 +52,62 @@ DEFINE_uint32(fuse_fd_get_retry_interval_ms, 100,
               "dingo-client during smooth upgrade");
 DEFINE_validator(fuse_fd_get_retry_interval_ms, brpc::PassValidate);
 
-int HandoverClient::FindOldPid(const std::string& stats_file) {
-  int pid = 0;
-  uint32_t retry = 0;
-  do {
-    pid = GetDingoFusePid(stats_file);
-    if (pid > 0) break;
-    std::this_thread::sleep_for(
-        std::chrono::milliseconds(FLAGS_fuse_fd_get_retry_interval_ms));
-  } while (++retry <= FLAGS_fuse_fd_get_max_retries);
-  return pid;
+HandoverClient::HandoverClient(std::function<bool()> cancel_requested)
+    : cancel_requested_(std::move(cancel_requested)) {}
+
+bool HandoverClient::CancelRequested() const {
+  if (!cancel_requested_ || !cancel_requested_()) return false;
+  errno = ECANCELED;
+  return true;
+}
+
+bool HandoverClient::SleepRetryInterval() const {
+  uint32_t remaining = FLAGS_fuse_fd_get_retry_interval_ms;
+  while (remaining > 0) {
+    if (CancelRequested()) return false;
+    const auto slice = std::min(remaining, 25u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+    remaining -= slice;
+  }
+  return true;
+}
+
+int HandoverClient::FindOldEndpoint(const std::string& stats_file,
+                                    std::string* comm_path) {
+  for (uint32_t retry = 0;; ++retry) {
+    if (CancelRequested()) return -1;
+    int pid = LoadDingoHandoverInfo(stats_file, comm_path);
+    if (pid > 0) return pid;
+    if (retry >= FLAGS_fuse_fd_get_max_retries) {
+      errno = ESRCH;
+      return -1;
+    }
+    if (!SleepRetryInterval()) return -1;
+  }
 }
 
 int HandoverClient::ReceiveFuseFd(const std::string& comm_path,
                                   struct fuse_buf* init_msg, int* comm_fd) {
-  int fuse_fd = GetFuseFd(comm_path.c_str(), init_msg->mem, init_msg->mem_size,
-                          &init_msg->size, comm_fd);
-  for (int i = 0; i < FLAGS_fuse_fd_get_max_retries && fuse_fd <= 2; i++) {
-    if (*comm_fd >= 0) {
-      close(*comm_fd);
-      *comm_fd = -1;
+  for (uint32_t retry = 0;; ++retry) {
+    if (CancelRequested()) return -1;
+    int fd = GetFuseFd(comm_path.c_str(), init_msg->mem, init_msg->mem_size,
+                       &init_msg->size, comm_fd, cancel_requested_);
+    if (fd > STDERR_FILENO) return fd;
+    if (fd >= 0) {
+      const int relocated = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+      const int error = errno;
+      close(fd);
+      if (relocated >= 0) return relocated;
+      close(std::exchange(*comm_fd, -1));
+      errno = error;
+      return -1;
     }
-    std::this_thread::sleep_for(
-        std::chrono::milliseconds(FLAGS_fuse_fd_get_retry_interval_ms));
-    fuse_fd = GetFuseFd(comm_path.c_str(), init_msg->mem, init_msg->mem_size,
-                        &init_msg->size, comm_fd);
+    if (errno == ECANCELED || CancelRequested()) return -1;
+    if (errno == ENAMETOOLONG || errno == EPROTO) return -1;
+    if (retry >= FLAGS_fuse_fd_get_max_retries || !SleepRetryInterval()) {
+      return -1;
+    }
   }
-  return fuse_fd;
 }
 
 bool HandoverClient::Handshake(int comm_fd, int old_pid) {
@@ -85,6 +117,7 @@ bool HandoverClient::Handshake(int comm_fd, int old_pid) {
     return false;
   }
 
+  // Once prepared, the old process may already be tearing down the VFS.
   HandoverMessage msg;
   if (!RecvHandoverMessage(comm_fd, &msg)) {
     LOG(ERROR) << "hot-upgrade: wait old handover message failed, old_pid: "
@@ -115,7 +148,9 @@ int HandoverClient::TakeOver(const std::string& mountpoint,
   const std::string stats_file =
       absl::StrFormat("%s/%s", mountpoint, dingofs::kStatsName);
 
-  int pid = FindOldPid(stats_file);
+  std::string comm_path;
+  const int pid = FindOldEndpoint(stats_file, &comm_path);
+  if ((pid <= 0 && errno == ECANCELED) || CancelRequested()) return -1;
   if (pid <= 0) {
     LOG(ERROR) << "hot-upgrade: find old process pid failed, filepath="
                << stats_file;
@@ -123,9 +158,7 @@ int HandoverClient::TakeOver(const std::string& mountpoint,
   }
 
   LOG(INFO) << "hot-upgrade: found old process, old_pid: " << pid;
-  UpgradeStateStore::GetInstance().SetOldFusePid(pid);
 
-  const std::string comm_path = GetFdCommFileName(stats_file);
   if (comm_path.empty()) {
     LOG(ERROR) << "hot-upgrade: missing fd_comm_path in " << stats_file;
     return -1;
@@ -134,28 +167,23 @@ int HandoverClient::TakeOver(const std::string& mountpoint,
             << comm_path;
 
   int comm_fd = -1;
-  auto close_comm = MakeScopedCleanup([&]() {
-    if (comm_fd >= 0) close(comm_fd);
-  });
-
-  int fuse_fd = ReceiveFuseFd(comm_path, init_msg, &comm_fd);
-  if (fuse_fd <= 2) {
-    LOG(ERROR) << "hot-upgrade: recv mount fd from old failed, old_pid: " << pid
-               << ", comm_path=" << comm_path;
+  butil::ScopedFD fuse_fd(ReceiveFuseFd(comm_path, init_msg, &comm_fd));
+  butil::ScopedFD comm(comm_fd);
+  if (!fuse_fd.is_valid()) {
+    if (errno == ECANCELED) return -1;
+    PLOG(ERROR) << "hot-upgrade: recv mount fd failed, old_pid: " << pid
+                << ", comm_path=" << comm_path;
     return -1;
   }
-  // The received /dev/fuse fd holds a reference to the kernel mount; close it
-  // on any failure below, and hand it to the caller (cancel) only on success.
-  auto close_fuse_fd = MakeScopedCleanup([&]() { close(fuse_fd); });
 
-  LOG(INFO) << "hot-upgrade: received fuse fd from old process, old_pid: "
-            << pid << ", mount fd: " << fuse_fd
-            << ", data size: " << init_msg->size;
-
-  if (!Handshake(comm_fd, pid)) return -1;
-
-  close_fuse_fd.cancel();
-  return fuse_fd;
+  if (CancelRequested()) {
+    LOG(INFO) << "hot-upgrade: cancelled before kPrepare, old_pid: " << pid;
+    errno = ECANCELED;
+    return -1;
+  }
+  if (!Handshake(comm.get(), pid)) return -1;
+  UpgradeStateStore::GetInstance().SetOldFusePid(pid);
+  return fuse_fd.release();
 }
 
 }  // namespace fuse

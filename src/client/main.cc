@@ -100,6 +100,8 @@ int main(int argc, char* argv[]) {
   // (fuse_set_signal_handlers only overrides SIG_DFL) and stray SIGHUPs never
   // unmount a live client. Hot-upgrade handover is driven purely over UDS.
   InstallSignal(SIGHUP, SIG_IGN);
+  // Keep SIGPIPE ignored even after fuse_remove_signal_handlers().
+  InstallSignal(SIGPIPE, SIG_IGN);
 
   //  parse gflags
   int rc = dingofs::ParseFlags(&argc, &argv, extras);
