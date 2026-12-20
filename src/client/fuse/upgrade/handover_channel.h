@@ -19,14 +19,13 @@
 
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <unistd.h>
 
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 
-#include "glog/logging.h"
-#include "utils/scoped_cleanup.h"
+#include "butil/files/scoped_file.h"
 
 namespace dingofs {
 namespace client {
@@ -99,125 +98,101 @@ inline bool RecvHandoverMessage(int fd, HandoverMessage* msg) {
   return true;
 }
 
-/**
- * Send a file descriptor over a Unix domain socket.
- * Returns 0 on success, -1 on error.
- *
- * @param socket unix domain socket
- * @param fd file descriptor to send
- * @param data data to send
- * @param data_size size of data to send
- */
+// Returns the number of payload bytes sent. A short write cannot be retried
+// with the same control message, since it would transfer the fd twice.
 inline int SendFd(int socket, int fd, void* data, size_t data_size) {
-  struct msghdr msg = {nullptr};
-  struct cmsghdr* cmsg = nullptr;
-  char buf[CMSG_SPACE(sizeof(int))];
-  struct iovec iov;
-
-  msg.msg_control = buf;
-  msg.msg_controllen = sizeof(buf);
-
-  cmsg = CMSG_FIRSTHDR(&msg);
+  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
+  iovec iov{data, data_size};
+  msghdr msg{};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  auto* cmsg = CMSG_FIRSTHDR(&msg);
   cmsg->cmsg_level = SOL_SOCKET;
   cmsg->cmsg_type = SCM_RIGHTS;
   cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(cmsg), &fd, sizeof(fd));
 
-  *((int*)CMSG_DATA(cmsg)) = fd;
-
-  msg.msg_controllen = cmsg->cmsg_len;
-
-  iov.iov_base = data;
-  iov.iov_len = data_size;
-  msg.msg_iov = &iov;
-  msg.msg_iovlen = 1;
-
-  return sendmsg(socket, &msg, MSG_NOSIGNAL);
+  ssize_t n;
+  do {
+    n = sendmsg(socket, &msg, MSG_NOSIGNAL);
+  } while (n < 0 && errno == EINTR);
+  return n;
 }
 
-/**
- * Get a file descriptor from a Unix domain socket.
- * Returns fuse fd, -1 on error.
- *
- * @param socket unix domain socket
- * @param data_buf buffer to store receive data
- * @param data_bufsize buffer size store receive data
- * @param real_size real size of receive data
- */
+inline bool RetryHandoverOnEintr(const std::function<bool()>& cancel) {
+  if (errno != EINTR) return false;
+  if (!cancel || !cancel()) return true;
+  errno = ECANCELED;
+  return false;
+}
+
 inline int GetFd(int socket, void* data_buf, size_t data_bufsize,
-                 size_t* real_size) {
-  struct msghdr msg = {nullptr, 0, nullptr, 0, nullptr, 0, 0};
-  struct cmsghdr* cmsg = nullptr;
-  char ctl_buf[CMSG_SPACE(sizeof(int))];
-  struct iovec iov;
-
-  msg.msg_control = ctl_buf;
-  msg.msg_controllen = sizeof(ctl_buf);
-
-  iov.iov_base = data_buf;
-  iov.iov_len = data_bufsize;
+                 size_t* real_size,
+                 const std::function<bool()>& cancel_requested = {}) {
+  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
+  iovec iov{data_buf, data_bufsize};
+  msghdr msg{};
   msg.msg_iov = &iov;
   msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  ssize_t n;
+  do {
+    msg.msg_controllen = sizeof(control);
+    n = recvmsg(socket, &msg, MSG_CMSG_CLOEXEC);
+  } while (n < 0 && RetryHandoverOnEintr(cancel_requested));
+  if (n < 0) return -1;
 
-  ssize_t recv_size = recvmsg(socket, &msg, 0);
-  if (recv_size == -1) {
+  // Even truncated ancillary data can install descriptors. Padding in
+  // CMSG_SPACE(sizeof(int)) can hold a second fd on 64-bit systems.
+  butil::ScopedFD received;
+  bool valid = !(msg.msg_flags & MSG_CTRUNC);
+  for (auto* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+    if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
+        c->cmsg_len < CMSG_LEN(0)) {
+      valid = false;
+      continue;
+    }
+    const size_t bytes = c->cmsg_len - CMSG_LEN(0);
+    if (bytes != sizeof(int)) valid = false;
+    for (size_t i = 0; i < bytes / sizeof(int); ++i) {
+      int fd;
+      memcpy(&fd, CMSG_DATA(c) + i * sizeof(fd), sizeof(fd));
+      if (received.is_valid()) valid = false;
+      received.reset(fd);
+    }
+  }
+  if (n == 0 || !valid || !received.is_valid()) {
+    errno = n == 0 ? ECONNRESET : EPROTO;
     return -1;
   }
-  *real_size = recv_size;
-
-  cmsg = CMSG_FIRSTHDR(&msg);
-  if (cmsg == nullptr || cmsg->cmsg_len != CMSG_LEN(sizeof(int))) {
-    return -1;
-  }
-  if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
-    return -1;
-  }
-  int tmpfd = *((int*)CMSG_DATA(cmsg));
-
-  return tmpfd;
+  *real_size = n;
+  return received.release();
 }
 
-/**
- * Get /dev/fuse file descriptor from a Unix domain socket.
- * Returns fuse fd, -1 on error.
- *
- * @param fd_comm_path unix domain socket file path
- * @param data_buf buffer to store receive data
- * @param data_bufsize buffer size store receive data
- * @param real_size real size of receive data
- */
 inline int GetFuseFd(const char* fd_comm_path, void* data_buf,
                      size_t data_bufsize, size_t* real_size,
-                     int* comm_fd = nullptr) {
-  int client_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (client_fd == -1) {
-    LOG(ERROR) << "create socket failed, path: " << fd_comm_path
-               << ", error: " << std::strerror(errno);
-    return -1;
-  }
-  auto defer_close = MakeScopedCleanup([&]() { close(client_fd); });
-
-  struct sockaddr_un addr;
-  memset(&addr, 0, sizeof(addr));
+                     int* comm_fd = nullptr,
+                     const std::function<bool()>& cancel_requested = {}) {
+  sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
-  strncpy(addr.sun_path, fd_comm_path, sizeof(addr.sun_path) - 1);
-  if (connect(client_fd, (struct sockaddr*)&addr, sizeof(addr)) == -1) {
-    LOG(ERROR) << "connect uds server failed, path: " << fd_comm_path
-               << ", error: " << std::strerror(errno);
+  if (strlen(fd_comm_path) >= sizeof(addr.sun_path)) {
+    errno = ENAMETOOLONG;
     return -1;
   }
-
-  int fuse_fd = GetFd(client_fd, data_buf, data_bufsize, real_size);
-  if (fuse_fd == -1) {
-    LOG(ERROR) << "get mount fd failed, error: " << std::strerror(errno);
-    return -1;
+  strcpy(addr.sun_path, fd_comm_path);
+  butil::ScopedFD client(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  if (!client.is_valid()) return -1;
+  const auto* address = reinterpret_cast<const sockaddr*>(&addr);
+  while (connect(client.get(), address, sizeof(addr)) < 0) {
+    if (!RetryHandoverOnEintr(cancel_requested)) return -1;
   }
 
-  if (comm_fd != nullptr) {
-    *comm_fd = client_fd;
-    defer_close.cancel();
-  }
-
-  return fuse_fd;
+  int fd =
+      GetFd(client.get(), data_buf, data_bufsize, real_size, cancel_requested);
+  if (fd >= 0 && comm_fd) *comm_fd = client.release();
+  return fd;
 }
 
 }  // namespace fuse
