@@ -24,6 +24,7 @@
 #include <string>
 #include <thread>
 
+#include "butil/files/scoped_file.h"
 #include "client/fuse/upgrade/handover_peer.h"
 
 struct fuse_buf;
@@ -39,9 +40,8 @@ namespace fuse {
 //
 // Dependencies are injected so this stays decoupled from FuseServer:
 //   - get_dev_fd: returns the /dev/fuse fd to hand off (read at connect time).
-//   - init_msg:   the saved INIT message to send alongside the fd; the
-//   pointed-to
-//                 buffer must outlive this server (owned by FuseServer).
+//   - init_msg: the saved INIT buffer owned by FuseServer, which must outlive
+//     this server.
 class HandoverServer : public HandoverPeer {
  public:
   HandoverServer(std::string socket_path, std::function<int()> get_dev_fd,
@@ -62,17 +62,31 @@ class HandoverServer : public HandoverPeer {
   // the listen socket. Idempotent. Called by the destructor.
   void Stop();
 
+  // Release any remaining peer only after the controller has joined.
+  void FinishStop();
+
   // ── HandoverPeer (driven by the handover controller) ──
   bool WaitHandoverPrepare() override;
+  bool TryBeginCheckpoint() override;
   bool NotifyReadyToExit() override;
   void NotifyHandoverAbort() override;
   pid_t PeerPid() override;
 
  private:
+  enum class PeerPhase : uint8_t {
+    kIdle,
+    kSending,
+    kOffered,
+    kPrepared,
+    kCheckpoint,
+    kCommitted,
+  };
+
+  enum class PeerLiveness : uint8_t { kAlive, kDead, kUnknown };
+
   void AcceptLoop();
-  bool IsHandoverInFlight();
-  uint64_t SetClientFd(int fd, pid_t pid);
-  void CloseClientFd(uint64_t expected_gen = 0);
+  PeerLiveness ProbePeerLocked() const;
+  void ClosePendingPeerLocked();
 
   std::string socket_path_;
   std::function<int()> get_dev_fd_;
@@ -82,18 +96,18 @@ class HandoverServer : public HandoverPeer {
   std::thread thread_;
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_{false};  // set by Stop(), checked by the accept loop
-  // Set once the old is past the point of no return (committing the handover).
-  // After this, AcceptLoop rejects ALL new connectors -- even when client_fd_
-  // is already cleared -- so the /dev/fuse fd is never handed to a second new
-  // while this process is winding down.
-  std::atomic<bool> committed_{false};
-  int server_fd_{-1};      // listen socket (closed by Stop)
-  int stop_event_fd_{-1};  // eventfd to wake the accept loop on Stop
+  butil::ScopedFD server_fd_;
+  butil::ScopedFD stop_event_fd_;
+  bool bound_socket_{false};
 
+  // Only an unprepared offer is replaceable. Once prepared, the controller
+  // owns this generation until it sends a terminal reply.
   std::mutex mutex_;
+  PeerPhase phase_{PeerPhase::kIdle};
   uint64_t client_gen_{0};
-  int client_fd_{-1};
-  pid_t client_pid_{-1};  // pid of the connected new process (SO_PEERCRED)
+  butil::ScopedFD client_fd_;
+  pid_t client_pid_{-1};
+  bool admission_closed_{false};
 };
 
 }  // namespace fuse

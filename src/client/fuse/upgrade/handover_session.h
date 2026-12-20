@@ -37,6 +37,8 @@ class HandoverSession {
   // Wait until in-flight requests have been replied. Returns 0 on success,
   // non-zero on timeout/error.
   virtual int WaitDrained(uint32_t timeout_ms) = 0;
+  // libfuse may signal exit before the session loop returns to its owner.
+  virtual bool IsExited() const { return false; }
   // Exit the session loop (fuse_session_exit).
   virtual void Exit() = 0;
 };

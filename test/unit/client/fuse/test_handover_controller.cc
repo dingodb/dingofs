@@ -43,6 +43,7 @@ constexpr auto kWaitTimeout = std::chrono::seconds(5);
 class MockHandoverPeer : public HandoverPeer {
  public:
   MOCK_METHOD(bool, WaitHandoverPrepare, (), (override));
+  MOCK_METHOD(bool, TryBeginCheckpoint, (), (override));
   MOCK_METHOD(bool, NotifyReadyToExit, (), (override));
   MOCK_METHOD(void, NotifyHandoverAbort, (), (override));
 };
@@ -52,7 +53,10 @@ class MockHandoverSession : public HandoverSession {
   MOCK_METHOD(void, PauseReceive, (), (override));
   MOCK_METHOD(void, ResumeReceive, (), (override));
   MOCK_METHOD(int, WaitDrained, (uint32_t), (override));
+  bool IsExited() const override { return exited.load(); }
   MOCK_METHOD(void, Exit, (), (override));
+
+  std::atomic<bool> exited{false};
 };
 
 // A one-shot latch the test waits on; a mock action fulfils it once the
@@ -93,6 +97,68 @@ class HandoverControllerTest : public ::testing::Test {
     return o;
   }
 
+  void ExpectAdoptedRollback(bool expect_checkpoint) {
+    UpgradeStateStore::GetInstance().UpdateFuseState(
+        FuseUpgradeState::kFuseUpgradeNew);
+    Latch resumed;
+    EXPECT_CALL(peer_, WaitHandoverPrepare()).WillOnce(Return(true));
+    EXPECT_CALL(session_, PauseReceive()).WillOnce([] {
+      EXPECT_EQ(State(), FuseUpgradeState::kFuseUpgradeNew);
+    });
+    EXPECT_CALL(peer_, NotifyHandoverAbort()).WillOnce([] {
+      EXPECT_EQ(State(), FuseUpgradeState::kFuseUpgradeNew);
+    });
+    EXPECT_CALL(session_, ResumeReceive()).WillOnce([&] { resumed.Signal(); });
+    EXPECT_CALL(peer_, NotifyReadyToExit()).Times(0);
+    EXPECT_CALL(session_, Exit()).Times(0);
+
+    bool checkpoint_ran = false;
+    HandoverController controller(Options(), &peer_, &session_);
+    controller.SetCheckpoint([&] {
+      checkpoint_ran = true;
+      EXPECT_EQ(State(), FuseUpgradeState::kFuseUpgradeOld);
+      return Status::Internal("checkpoint failed");
+    });
+    controller.Start();
+    ASSERT_TRUE(controller.RequestHandover());
+    ASSERT_TRUE(resumed.Wait());
+    controller.Stop();
+    EXPECT_EQ(checkpoint_ran, expect_checkpoint);
+    EXPECT_EQ(State(), FuseUpgradeState::kFuseUpgradeNew);
+  }
+
+  void ExpectStopDuringDrain(int drain_result) {
+    Latch draining;
+    Latch release;
+    Latch resumed;
+    auto options = Options();
+    options.drain_timeout_ms = 5000;
+    EXPECT_CALL(peer_, WaitHandoverPrepare()).WillOnce(Return(true));
+    EXPECT_CALL(session_, PauseReceive());
+    EXPECT_CALL(session_, WaitDrained(200)).WillOnce([&](uint32_t) {
+      draining.Signal();
+      EXPECT_TRUE(release.Wait());
+      return drain_result;
+    });
+    EXPECT_CALL(peer_, TryBeginCheckpoint()).Times(0);
+    EXPECT_CALL(peer_, NotifyHandoverAbort());
+    EXPECT_CALL(session_, ResumeReceive()).WillOnce([&] { resumed.Signal(); });
+    EXPECT_CALL(session_, Exit()).Times(0);
+    HandoverController controller(options, &peer_, &session_);
+    controller.SetCheckpoint([] {
+      ADD_FAILURE() << "shutdown must prevent checkpoint";
+      return Status::OK();
+    });
+    controller.Start();
+    ASSERT_TRUE(controller.RequestHandover());
+    EXPECT_TRUE(draining.Wait());
+    controller.RequestStop();
+    release.Signal();
+    EXPECT_TRUE(resumed.Wait());
+    controller.Stop();
+    EXPECT_EQ(State(), FuseUpgradeState::kFuseNormal);
+  }
+
   MockHandoverPeer peer_;
   MockHandoverSession session_;
 };
@@ -108,6 +174,7 @@ TEST_F(HandoverControllerTest, HappyPath_DrainCheckpointCommitExits) {
     EXPECT_CALL(peer_, WaitHandoverPrepare()).WillOnce(Return(true));
     EXPECT_CALL(session_, PauseReceive());
     EXPECT_CALL(session_, WaitDrained(100)).WillOnce(Return(0));
+    EXPECT_CALL(peer_, TryBeginCheckpoint()).WillOnce(Return(true));
     EXPECT_CALL(peer_, NotifyReadyToExit()).WillOnce(Return(true));
     EXPECT_CALL(session_, Exit()).WillOnce(InvokeWithoutArgs([&] {
       done.Signal();
@@ -275,6 +342,7 @@ TEST_F(HandoverControllerTest, CommitExitsEvenIfReadyNotifyFails) {
     EXPECT_CALL(peer_, WaitHandoverPrepare()).WillOnce(Return(true));
     EXPECT_CALL(session_, PauseReceive());
     EXPECT_CALL(session_, WaitDrained(_)).WillOnce(Return(0));
+    EXPECT_CALL(peer_, TryBeginCheckpoint()).WillOnce(Return(true));
     EXPECT_CALL(peer_, NotifyReadyToExit()).WillOnce(Return(false));
     EXPECT_CALL(session_, Exit()).WillOnce(InvokeWithoutArgs([&] {
       done.Signal();
@@ -299,6 +367,7 @@ TEST_F(HandoverControllerTest, CheckpointFails_Aborts) {
     EXPECT_CALL(peer_, WaitHandoverPrepare()).WillOnce(Return(true));
     EXPECT_CALL(session_, PauseReceive());
     EXPECT_CALL(session_, WaitDrained(_)).WillOnce(Return(0));
+    EXPECT_CALL(peer_, TryBeginCheckpoint()).WillOnce(Return(true));
     EXPECT_CALL(peer_, NotifyHandoverAbort());
     EXPECT_CALL(session_, ResumeReceive()).WillOnce(InvokeWithoutArgs([&] {
       done.Signal();
@@ -327,6 +396,108 @@ TEST_F(HandoverControllerTest, LifecycleStartStopIdempotent) {
   controller.Start();
   controller.Stop();
   controller.Stop();  // idempotent
+}
+
+TEST_F(HandoverControllerTest,
+       TryBeginCheckpointRejected_AbortsAndRestoresAdoptedState) {
+  EXPECT_CALL(session_, WaitDrained(100)).WillOnce(Return(0));
+  EXPECT_CALL(peer_, TryBeginCheckpoint()).WillOnce([] {
+    EXPECT_EQ(State(), FuseUpgradeState::kFuseUpgradeNew);
+    return false;
+  });
+  ExpectAdoptedRollback(false);
+}
+
+TEST_F(HandoverControllerTest, DrainTimeout_PreservesAdoptedState) {
+  EXPECT_CALL(session_, WaitDrained(100)).WillOnce(Return(-1));
+  EXPECT_CALL(peer_, TryBeginCheckpoint()).Times(0);
+  ExpectAdoptedRollback(false);
+}
+
+TEST_F(HandoverControllerTest, CheckpointFailure_RestoresAdoptedState) {
+  EXPECT_CALL(session_, WaitDrained(100)).WillOnce(Return(0));
+  EXPECT_CALL(peer_, TryBeginCheckpoint()).WillOnce(Return(true));
+  ExpectAdoptedRollback(true);
+}
+
+TEST_F(HandoverControllerTest, SessionExitedBeforeDrainSkipsPauseAndWakeup) {
+  struct ExitingSession : MockHandoverSession {
+    MOCK_METHOD(bool, IsExited, (), (const, override));
+  } session;
+  // Exit just after the prepare check, before the drain starts.
+  EXPECT_CALL(session, IsExited())
+      .WillOnce(Return(false))
+      .WillRepeatedly(Return(true));
+  EXPECT_CALL(session, PauseReceive()).Times(0);
+  EXPECT_CALL(session, WaitDrained(_)).Times(0);
+  EXPECT_CALL(session, ResumeReceive());
+  EXPECT_CALL(peer_, WaitHandoverPrepare()).WillOnce(Return(true));
+  EXPECT_CALL(peer_, TryBeginCheckpoint()).Times(0);
+  Latch aborted;
+  EXPECT_CALL(peer_, NotifyHandoverAbort()).WillOnce([&] { aborted.Signal(); });
+  auto options = Options();
+  options.statfs_wakeup_fn = [](const auto&, const auto&) {
+    ADD_FAILURE() << "exited session must not start statfs wakeup";
+  };
+  HandoverController controller(options, &peer_, &session);
+  controller.SetCheckpoint([] { return Status::OK(); });
+  controller.Start();
+  ASSERT_TRUE(controller.RequestHandover());
+  ASSERT_TRUE(aborted.Wait());
+  controller.Stop();
+}
+
+TEST_F(HandoverControllerTest,
+       CheckpointFailureWhileSessionExitedStopsController) {
+  std::promise<void> stopped;
+  auto done = stopped.get_future();
+  EXPECT_CALL(peer_, WaitHandoverPrepare()).WillOnce(Return(true));
+  EXPECT_CALL(session_, PauseReceive());
+  EXPECT_CALL(session_, WaitDrained(_)).WillOnce(Return(0));
+  EXPECT_CALL(peer_, TryBeginCheckpoint()).WillOnce(Return(true));
+  EXPECT_CALL(peer_, NotifyHandoverAbort());
+  EXPECT_CALL(session_, ResumeReceive()).WillOnce([&] {
+    stopped.set_value_at_thread_exit();
+  });
+  HandoverController controller(Options(), &peer_, &session_);
+  controller.SetCheckpoint([&] {
+    // A queued request would trigger another prepare if rollback kept looping.
+    EXPECT_TRUE(controller.RequestHandover());
+    session_.exited.store(true);
+    return Status::Internal("checkpoint failed");
+  });
+  controller.Start();
+  ASSERT_TRUE(controller.RequestHandover());
+  ASSERT_EQ(done.wait_for(kWaitTimeout), std::future_status::ready);
+  controller.Stop();
+  EXPECT_EQ(State(), FuseUpgradeState::kFuseNormal);
+}
+
+TEST_F(HandoverControllerTest,
+       SessionExitedDuringDrain_AbortsEvenWhenWaitDrainedReturnsZero) {
+  EXPECT_CALL(session_, WaitDrained(100)).WillOnce([&](uint32_t) {
+    session_.exited.store(true);
+    return 0;
+  });
+  EXPECT_CALL(peer_, TryBeginCheckpoint()).Times(0);
+  ExpectAdoptedRollback(false);
+}
+
+TEST_F(HandoverControllerTest, RequestStopDuringDrain_AbortsWithoutCheckpoint) {
+  ExpectStopDuringDrain(-1);
+}
+
+TEST_F(HandoverControllerTest,
+       RequestStopWhenWaitDrainedReturnsZero_AbortsWithoutCheckpoint) {
+  ExpectStopDuringDrain(0);
+}
+
+TEST_F(HandoverControllerTest, RequestHandoverRejectedAfterRequestStop) {
+  HandoverController controller(Options(), &peer_, &session_);
+  controller.Start();
+  controller.RequestStop();
+  EXPECT_FALSE(controller.RequestHandover());
+  controller.Stop();
 }
 
 }  // namespace fuse
