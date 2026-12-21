@@ -92,6 +92,9 @@ constexpr uint64_t kInoBucketMask = (1ULL << kInoBucketBits) - 1;
 // 64TB
 constexpr uint64_t kMaxFileLength = 1024ULL * 1024 * 1024 * 1024 * 64;
 inline bool IsValidFileSize(uint64_t size) { return size <= kMaxFileLength; }
+inline bool IsValidFileRange(uint64_t offset, uint64_t size) {
+  return offset <= kMaxFileLength && size <= kMaxFileLength - offset;
+}
 
 }  // namespace dingofs
 
