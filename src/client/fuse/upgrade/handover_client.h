@@ -17,6 +17,7 @@
 #ifndef DINGOFS_SRC_CLIENT_FUSE_UPGRADE_HANDOVER_CLIENT_H_
 #define DINGOFS_SRC_CLIENT_FUSE_UPGRADE_HANDOVER_CLIENT_H_
 
+#include <functional>
 #include <string>
 
 struct fuse_buf;
@@ -31,20 +32,28 @@ namespace fuse {
 // HandoverServer.
 class HandoverClient {
  public:
+  using EndpointLoader =
+      std::function<int(const std::string&, std::string*, int*)>;
+
+  explicit HandoverClient(std::function<bool()> cancel_requested = {},
+                          EndpointLoader endpoint_loader = {});
+
   // Take over the mount served by an old dingo-client. On success returns the
   // received /dev/fuse fd (> 2) and fills init_msg with the old's INIT message;
   // returns -1 on any failure (the caller then aborts the smooth upgrade).
   int TakeOver(const std::string& mountpoint, struct fuse_buf* init_msg);
 
  private:
-  // Poll the mount's stats file until the old dingo-client pid appears (bounded
-  // by fuse_fd_get_max_retries). Returns the pid, or <= 0 if not found.
-  int FindOldPid(const std::string& stats_file);
+  bool CancelRequested() const;
+  bool SleepRetryInterval() const;
+
+  // Return the old pid and socket path from a single .stats snapshot.
+  int FindOldEndpoint(const std::string& stats_file, std::string* comm_path);
 
   // Connect the old's UDS and receive the /dev/fuse fd + INIT message, retrying
   // until a valid fd arrives or the retry budget runs out. On success returns
   // the fd (> 2) and *comm_fd holds the still-open UDS connection (for the
-  // handshake); otherwise returns <= 2.
+  // handshake); otherwise returns -1.
   int ReceiveFuseFd(const std::string& comm_path, struct fuse_buf* init_msg,
                     int* comm_fd);
 
@@ -52,6 +61,9 @@ class HandoverClient {
   // kPrepare, then wait for kReadyToExit. Returns false on any
   // failure or a kNack (old rejected and kept serving).
   bool Handshake(int comm_fd, int old_pid);
+
+  std::function<bool()> cancel_requested_;
+  EndpointLoader endpoint_loader_;
 };
 
 }  // namespace fuse

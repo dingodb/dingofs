@@ -21,6 +21,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -63,6 +64,14 @@ using ::testing::SaveArg;
 using ::testing::SetArgPointee;
 
 namespace {
+
+constexpr std::pair<uint64_t, uint64_t> kWrappingRanges[] = {
+    {UINT64_MAX - 7, 16}, {UINT64_MAX, 1}};
+
+void ExpectFileTooLarge(const Status& status) {
+  EXPECT_TRUE(status.IsFileTooLarge()) << status.ToString();
+  EXPECT_EQ(status.ToSysErrNo(), EFBIG);
+}
 
 // Minimal in-memory PasswdSource for the uid/gid wiring tests. Mirrors the
 // TableSource used by uid_gid_mapper_test.cc, kept local since that helper is
@@ -261,6 +270,71 @@ TEST_F(VFSImplTest, GetAttr_DelegatesToMetaSystem) {
   Status s = vfs_->GetAttr(ctx_, 55u, &out);
   EXPECT_TRUE(s.ok());
   EXPECT_EQ(out.ino, 55u);
+}
+
+TEST_F(VFSImplTest, FileRangeBoundaries) {
+  EXPECT_TRUE(IsValidFileRange(0, 0));
+  EXPECT_TRUE(IsValidFileRange(kMaxFileLength, 0));
+  EXPECT_TRUE(IsValidFileRange(kMaxFileLength - 1, 1));
+  EXPECT_FALSE(IsValidFileRange(kMaxFileLength, 1));
+  EXPECT_FALSE(IsValidFileRange(kMaxFileLength + 1, 0));
+  EXPECT_FALSE(IsValidFileRange(UINT64_MAX - 7, 16));
+  EXPECT_FALSE(IsValidFileRange(UINT64_MAX, 1));
+  EXPECT_FALSE(IsValidFileRange(0, UINT64_MAX));
+}
+
+TEST_F(VFSImplTest, Fallocate_RejectsWrappingRangesBeforeMetaCall) {
+  EXPECT_CALL(*mock_meta_system_, Fallocate).Times(0);
+  for (const auto& [offset, size] : kWrappingRanges) {
+    ExpectFileTooLarge(vfs_->Fallocate(ctx_, 55, 0, offset, size));
+  }
+}
+
+TEST_F(VFSImplTest, CopyFileRange_RejectsWrappingRangesBeforeMetaCall) {
+  EXPECT_CALL(*mock_meta_system_, CopyFileRange).Times(0);
+  for (const auto& [offset, size] : kWrappingRanges) {
+    uint64_t copied = 123;
+    ExpectFileTooLarge(
+        vfs_->CopyFileRange(ctx_, 55, offset, 0, 56, 0, 0, size, 0, &copied));
+    EXPECT_EQ(copied, 0);
+    copied = 123;
+    ExpectFileTooLarge(
+        vfs_->CopyFileRange(ctx_, 55, 0, 0, 56, offset, 0, size, 0, &copied));
+    EXPECT_EQ(copied, 0);
+  }
+}
+
+TEST_F(VFSImplTest, Read_RejectsWrappingRangesBeforeMetaCall) {
+  constexpr Ino kIno = 57;
+  uint64_t fh = 0;
+  ASSERT_TRUE(vfs_->Open(ctx_, kIno, O_RDONLY, &fh, nullptr).ok());
+  EXPECT_CALL(*mock_meta_system_, GetAttr).Times(0);
+  EXPECT_CALL(*mock_meta_system_, ReadSlice).Times(0);
+
+  for (const auto& [offset, size] : kWrappingRanges) {
+    DataBuffer buffer;
+    uint64_t read = 0;
+    ExpectFileTooLarge(
+        vfs_->Read(ctx_, kIno, &buffer, size, offset, fh, &read));
+  }
+  EXPECT_TRUE(vfs_->Release(ctx_, kIno, fh).ok());
+}
+
+TEST_F(VFSImplTest, Write_RejectsWrappingRangesBeforeMetaCall) {
+  constexpr Ino kIno = 57;
+  uint64_t fh = 0;
+  ASSERT_TRUE(vfs_->Open(ctx_, kIno, O_WRONLY, &fh, nullptr).ok());
+  EXPECT_CALL(*mock_meta_system_, Write).Times(0);
+  EXPECT_CALL(*mock_meta_system_, WriteSlice).Times(0);
+
+  const char buf[16] = {};
+  for (const auto& [offset, size] : kWrappingRanges) {
+    uint64_t written = 123;
+    ExpectFileTooLarge(
+        vfs_->Write(ctx_, kIno, buf, size, offset, fh, &written));
+    EXPECT_EQ(written, 0);
+  }
+  EXPECT_TRUE(vfs_->Release(ctx_, kIno, fh).ok());
 }
 
 TEST_F(VFSImplTest, SetAttr_RejectsFileSizeAboveLimitBeforeMetaCall) {

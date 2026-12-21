@@ -18,15 +18,18 @@ All tests use a mock core (BindingClient) — no real DingoFS cluster needed.
 """
 
 import errno
+import threading
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from contextlib import contextmanager
 from unittest.mock import call
 
 import pytest
 
+from dingofs.client import Client
 from dingofs.exceptions import DingofsError
-from dingofs.file import DingoFile
 
 from .conftest import (
-    err_status, ok_status, make_attr, make_file, make_core,
+    err_status, ok_status, make_attr, make_file,
 )
 
 
@@ -176,6 +179,18 @@ class TestRead:
 # write()
 # ===========================================================================
 
+def record_writes(core):
+    """Snapshot payloads before write() releases its temporary memoryview."""
+    writes = []
+
+    def record(ino, data, size, offset, fh):
+        writes.append(call(ino, bytes(data), size, offset, fh))
+        return core.Write.return_value
+
+    core.Write.side_effect = record
+    return writes
+
+
 class TestWrite:
     def test_write_returns_byte_count(self, wb_file):
         f, core = wb_file
@@ -192,9 +207,31 @@ class TestWrite:
     def test_write_uses_correct_arguments(self, wb_file):
         f, core = wb_file
         f._offset = 10
+        writes = record_writes(core)
         core.Write.return_value = (ok_status(), 3)
         f.write(b"abc")
-        core.Write.assert_called_once_with(10, b"abc", 3, 10, 42)
+        assert writes == [call(10, b"abc", 3, 10, 42)]
+
+    def test_write_counts_bytes_for_typed_view(self, wb_file):
+        f, core = wb_file
+        writes = record_writes(core)
+        core.Write.return_value = (ok_status(), 4)
+        with memoryview(b"abcd").cast("H") as data:
+            assert f.write(data) == 4
+        assert writes == [call(10, b"abcd", 4, 0, 42)]
+        assert f.tell() == 4
+
+    @pytest.mark.parametrize("mode", ["wb", "ab"])
+    def test_empty_write_skips_core(self, mode):
+        f, core = make_file(mode=mode)
+        f.seek(7)
+        assert f.write(b"") == 0
+        assert f.tell() == 7
+        f.close()
+        with pytest.raises(ValueError, match="closed"):
+            f.write(b"")
+        core.GetAttr.assert_not_called()
+        core.Write.assert_not_called()
 
     def test_write_null_bytes(self, wb_file):
         f, core = wb_file
@@ -205,12 +242,13 @@ class TestWrite:
     def test_write_append_mode_seeks_end_first(self):
         """Append mode: each write queries GetAttr to find EOF."""
         f, core = make_file(mode="ab", file_length=50)
+        writes = record_writes(core)
         core.Write.return_value = (ok_status(), 5)
         f.write(b"hello")
         # GetAttr must be called to find current EOF
         core.GetAttr.assert_called_once()
         # Write must start at EOF offset (50)
-        core.Write.assert_called_once_with(10, b"hello", 5, 50, 42)
+        assert writes == [call(10, b"hello", 5, 50, 42)]
 
     def test_write_error_raises_dingofserror(self, wb_file):
         f, core = wb_file
@@ -218,6 +256,17 @@ class TestWrite:
         with pytest.raises(DingofsError) as exc_info:
             f.write(b"data")
         assert exc_info.value.dingofs_errno == errno.ENOSPC
+
+    def test_failed_append_preserves_position(self):
+        f, core = make_file(mode="a+b", file_length=50)
+        f.seek(7)
+        writes = record_writes(core)
+        core.Write.return_value = (err_status(errno.ENOSPC), 0)
+        with pytest.raises(DingofsError) as exc_info:
+            f.write(b"data")
+        assert exc_info.value.dingofs_errno == errno.ENOSPC
+        assert writes == [call(10, b"data", 4, 50, 42)]
+        assert f.tell() == 7
 
     def test_write_on_read_only_raises_ebadf(self, rb_file):
         f, _ = rb_file
@@ -358,6 +407,148 @@ class TestFsync:
 
 
 # ===========================================================================
+# Concurrent operations
+# ===========================================================================
+
+@contextmanager
+def paused_io(backend, operation, concurrent):
+    """Pause a core call and start a second operation on the same file."""
+    entered = threading.Event()
+    resume = threading.Event()
+    started = threading.Event()
+
+    def pause(*args):
+        entered.set()
+        assert resume.wait(5)
+        return backend.return_value
+
+    def run_concurrent():
+        started.set()
+        return concurrent()
+
+    backend.side_effect = pause
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(operation)
+        try:
+            assert entered.wait(5)
+            other = pool.submit(run_concurrent)
+            assert started.wait(5)
+            yield other
+        finally:
+            resume.set()
+        pending.result(timeout=5)
+        other.result(timeout=5)
+
+
+class TestConcurrency:
+    @pytest.mark.parametrize("op,base,expected", [
+        ("write", bytes, []),
+        ("read_into", bytearray, [0]),
+    ])
+    def test_buffer_len_can_call_tell(self, rw_file, op, base, expected):
+        f, core = rw_file
+        core.read_into.return_value = (ok_status(), 5)
+        positions = []
+        results = []
+
+        class Buffer(base):
+            def __len__(self):
+                positions.append(f.tell())
+                return super().__len__()
+
+        def run():
+            results.append(getattr(f, op)(Buffer(b"hello")))
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive(), "tell() blocked inside __len__"
+        assert positions == expected
+        assert results == [5]
+        assert f.tell() == 5
+
+    def test_write_pins_bytearray_until_return(self, wb_file):
+        f, core = wb_file
+        buf = bytearray(b"hello")
+
+        def try_resize():
+            with pytest.raises(BufferError):
+                buf.clear()
+
+        with paused_io(core.Write, lambda: f.write(buf), try_resize) as resize:
+            resize.result(timeout=2)
+        assert f.tell() == 5
+        buf.clear()  # The caller can resize again after write returns.
+
+    def test_read_on_busy_handle_does_not_block_other_appender(self, core):
+        client = Client()
+        client._core = core
+        core.Create.side_effect = [
+            (ok_status(), 41, make_attr(ino=10)),
+            (err_status(errno.EEXIST), 0, None),
+        ]
+        core.read_bytes.return_value = (ok_status(), b"x")
+        core.GetAttr.side_effect = [
+            (ok_status(), make_attr(length=100)),
+            (ok_status(), make_attr(length=105)),
+        ]
+        writes = record_writes(core)
+        buf = bytearray(b"first")
+        with client.open("/f", "a+") as f1, client.open("/f", "ab") as f2:
+            assert f1._append_lock is not None
+            assert f1._append_lock is f2._append_lock
+            with paused_io(core.read_bytes, lambda: f1.read(1),
+                           lambda: f1.write(buf)) as blocked:
+                with pytest.raises(TimeoutError):
+                    blocked.result(timeout=0.05)
+                with pytest.raises(BufferError):
+                    buf.clear()
+                assert f2.write(b"other") == 5
+                assert writes == [call(10, b"other", 5, 100, 42)]
+            assert blocked.result() == 5
+            assert writes[1:] == [call(10, b"first", 5, 105, 41)]
+
+    @pytest.mark.parametrize("op", ["read", "write"])
+    def test_close_waits_for_io(self, rw_file, op):
+        f, core = rw_file
+        if op == "read":
+            backend, operation = core.read_bytes, f.read
+        else:
+            backend, operation = core.Write, lambda: f.write(b"hello")
+
+        with paused_io(backend, operation, f.close) as close:
+            with pytest.raises(TimeoutError):
+                close.result(timeout=0.05)
+            core.Flush.assert_not_called()
+            core.Release.assert_not_called()
+        assert f.closed
+        core.Flush.assert_called_once_with(10, 42)
+        core.Release.assert_called_once_with(10, 42)
+
+    @pytest.mark.parametrize("op, args, expected", [
+        ("read", (1,), b"x"),
+        ("read_into", (bytearray(1),), 1),
+        ("seek", (2, 1), 7),
+        ("tell", (), 5),
+        ("flush", (), None),
+        ("fsync", (), None),
+    ])
+    def test_operation_waits_for_write(self, rw_file, op, args, expected):
+        f, core = rw_file
+        core.read_bytes.return_value = (ok_status(), b"x")
+        core.read_into.return_value = (ok_status(), 1)
+        with paused_io(core.Write, lambda: f.write(b"hello"),
+                       lambda: getattr(f, op)(*args)) as other:
+            with pytest.raises(TimeoutError):
+                other.result(timeout=0.05)
+        assert other.result() == expected
+        if op == "read":
+            core.read_bytes.assert_called_once_with(10, 1, 5, 42)
+        elif op == "read_into":
+            core.read_into.assert_called_once_with(10, args[0], 1, 5, 42)
+
+
+# ===========================================================================
 # close()
 # ===========================================================================
 
@@ -384,6 +575,20 @@ class TestClose:
         with pytest.raises(DingofsError):
             f.close()
         # Release still called despite Flush error
+        core.Release.assert_called_once_with(10, 42)
+
+    @pytest.mark.parametrize("flush_error", [None, errno.ENOSPC])
+    def test_close_reports_first_error(self, wb_file, flush_error):
+        f, core = wb_file
+        if flush_error:
+            core.Flush.return_value = err_status(flush_error)
+        core.Release.return_value = err_status(errno.EIO)
+        with pytest.raises(DingofsError) as exc_info:
+            f.close()
+        assert exc_info.value.dingofs_errno == (flush_error or errno.EIO)
+        assert f.closed
+        f.close()
+        core.Flush.assert_called_once_with(10, 42)
         core.Release.assert_called_once_with(10, 42)
 
     def test_close_marks_closed_before_c_calls(self, wb_file):

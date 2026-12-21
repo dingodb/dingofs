@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 
+#include "butil/files/scoped_file.h"
 #include "bvar/status.h"
 #include "client/fuse/fuse_common.h"
 #include "common/status.h"
@@ -76,6 +77,7 @@ class FuseServer {
   int SessionLoop();
   void ExportMetrics(const std::string& key, const std::string& value);
 
+  void StopHandover();
   int GetDevFd() const;
 
   std::string program_name_;
@@ -92,7 +94,12 @@ class FuseServer {
     0
   };
 
-  // Manager smooth upgrade
+  // How libfuse acquired the mount is independent of later handovers.
+  enum class MountOrigin : uint8_t { kNone, kFresh, kAdopted };
+  MountOrigin mount_origin_{MountOrigin::kNone};
+  bool pending_adopted_unmount_{false};
+  butil::ScopedFD adopted_probe_fd_;
+
   std::string fd_comm_file_;
 
   std::unique_ptr<HandoverServer> handover_server_;

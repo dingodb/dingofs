@@ -17,12 +17,14 @@
 #include <glog/logging.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 
 #include "client/fuse/fs_context.h"
+#include "client/fuse/fuse_common.h"
 #include "client/fuse/fuse_server.h"
 #include "common/flag.h"
 #include "common/helper.h"
@@ -100,6 +102,8 @@ int main(int argc, char* argv[]) {
   // (fuse_set_signal_handlers only overrides SIG_DFL) and stray SIGHUPs never
   // unmount a live client. Hot-upgrade handover is driven purely over UDS.
   InstallSignal(SIGHUP, SIG_IGN);
+  // Keep SIGPIPE ignored even after fuse_remove_signal_handlers().
+  InstallSignal(SIGPIPE, SIG_IGN);
 
   //  parse gflags
   int rc = dingofs::ParseFlags(&argc, &argv, extras);
@@ -128,9 +132,9 @@ int main(int argc, char* argv[]) {
 
   // check mountpoint path is accessable
   const char* orig_mountpoint = argv[2];
-  struct stat sb;
-  if (stat(orig_mountpoint, &sb) == -1) {
-    if (errno == ENOTCONN) {  // mountpoint not umount last time
+  if (StatMountpointInode(orig_mountpoint, nullptr) == -1) {
+    const int stat_err = errno;
+    if (stat_err == ENOTCONN) {  // mountpoint not umount last time
       std::cerr << fmt::format(
           "{} auto umount {}, last time not unmount properly\n",
           dingofs::client::RedString("WARNING:"), orig_mountpoint);
@@ -142,7 +146,7 @@ int main(int argc, char* argv[]) {
       }
     } else {
       std::cerr << fmt::format("can't stat {}, errmsg: {}\n", orig_mountpoint,
-                               strerror(errno));
+                               strerror(stat_err));
       return EXIT_FAILURE;
     }
   }

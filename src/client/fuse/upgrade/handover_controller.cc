@@ -18,7 +18,9 @@
 
 #include <sys/vfs.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -36,21 +38,44 @@ namespace fuse {
 
 class HandoverController::HandoverRequestEvent {
  public:
-  void Notify() {
+  explicit HandoverRequestEvent(std::atomic<bool>& shutdown)
+      : shutdown_(shutdown) {}
+
+  void Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    notified_ = false;
+    shutdown_.store(false);
+  }
+
+  bool Notify() {
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (shutdown_.load()) return false;
       notified_ = true;
     }
     cond_.notify_one();
+    return true;
   }
 
-  void Wait() {
+  void Shutdown() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      shutdown_.store(true);
+    }
+    cond_.notify_all();
+  }
+
+  bool Wait() {
     std::unique_lock<std::mutex> lock(mutex_);
-    cond_.wait(lock, [this]() { return notified_; });
+    cond_.wait(lock, [this]() { return notified_ || shutdown_.load(); });
     notified_ = false;
+    return !shutdown_.load();
   }
 
  private:
+  // Drain reads this flag without locking. All writes hold the wait mutex
+  // so shutdown cannot race the transition from predicate check to sleep.
+  std::atomic<bool>& shutdown_;
   std::mutex mutex_;
   std::condition_variable cond_;
   bool notified_{false};
@@ -110,7 +135,7 @@ HandoverController::HandoverController(HandoverOptions options,
     : options_(std::move(options)),
       peer_(peer),
       session_(session),
-      request_event_(std::make_unique<HandoverRequestEvent>()) {
+      request_event_(std::make_unique<HandoverRequestEvent>(shutdown_)) {
   CHECK(peer_ != nullptr) << "handover peer must not be null";
   CHECK(session_ != nullptr) << "handover session must not be null";
 }
@@ -124,36 +149,39 @@ void HandoverController::SetCheckpoint(HandoverCheckpoint checkpoint) {
 
 void HandoverController::Start() {
   if (started_) return;
-  started_ = true;
+  request_event_->Reset();
+  started_.store(true);
   thread_ = std::thread(&HandoverController::Run, this);
 }
 
+void HandoverController::RequestStop() { request_event_->Shutdown(); }
+
 void HandoverController::Stop() {
-  if (!started_) return;
-  shutdown_.store(true);
-  request_event_->Notify();
+  RequestStop();
   if (thread_.joinable()) thread_.join();
-  started_ = false;
+  started_.store(false);
 }
 
 bool HandoverController::RequestHandover() {
-  if (!started_) return false;
-  request_event_->Notify();
-  return true;
+  if (!started_.load() || shutdown_.load()) return false;
+  return request_event_->Notify();
 }
 
-bool HandoverController::WaitForRequest() {
-  request_event_->Wait();
-  return !shutdown_.load();
-}
+bool HandoverController::WaitForRequest() { return request_event_->Wait(); }
 
 void HandoverController::Run() {
   while (WaitForRequest()) {
     // The UDS callback wakes us after fd transfer. Only a valid kPrepare
     // authorizes draining the session.
     if (!peer_->WaitHandoverPrepare()) {
+      if (StopRequested()) return;
       LOG(ERROR) << "hot-upgrade: invalid handover request, keep serving";
       continue;
+    }
+
+    if (StopRequested()) {
+      peer_->NotifyHandoverAbort();
+      return;
     }
 
     // Reject an early request before pausing I/O if FuseOpInit has not
@@ -171,26 +199,37 @@ void HandoverController::Run() {
       continue;
     }
 
-    UpgradeStateStore::GetInstance().UpdateFuseState(
-        FuseUpgradeState::kFuseUpgradeOld);
-    LOG(INFO) << "hot-upgrade: handover requested by new process, new_pid: "
-              << peer_->PeerPid() << ", begin controlled drain";
-
+    LOG(INFO) << "hot-upgrade: begin controlled drain, new_pid: "
+              << peer_->PeerPid();
     Status s = DrainSessionForHandover();
     if (!s.ok()) {
       AbortHandover(s);
+      if (StopRequested()) return;
       continue;
     }
 
-    // Today the registered checkpoint tears down VFS and dumps state; if that
-    // stop/dump step fails it LOG(FATAL)s because we are already past the clean
-    // rollback point. This non-OK path is still intentional for two cases:
-    // missing/unregistered checkpoint, and the future resumable checkpoint
-    // design where pre-teardown flush/dump can fail and old should resume
-    // serving.
+    // A session with all workers exiting can report a successful drain.
+    // Check the session itself before authorizing irreversible teardown.
+    if (StopRequested()) {
+      AbortHandover(Status::Abort(ECANCELED, "shutdown during drain"));
+      return;
+    }
+    if (!peer_->TryBeginCheckpoint()) {
+      AbortHandover(Status::Abort(
+          ECANCELED, "handover checkpoint authorization rejected"));
+      if (StopRequested()) return;
+      continue;
+    }
+
+    // A previously adopted mount must retain its provenance on rollback.
+    auto& store = UpgradeStateStore::GetInstance();
+    const auto prev_state = store.GetFuseState();
+    store.UpdateFuseState(FuseUpgradeState::kFuseUpgradeOld);
     s = RunCheckpoint();
     if (!s.ok()) {
+      store.UpdateFuseState(prev_state);
       AbortHandover(s);
+      if (StopRequested()) return;
       continue;
     }
 
@@ -200,30 +239,30 @@ void HandoverController::Run() {
 }
 
 Status HandoverController::DrainSessionForHandover() {
+  if (StopRequested()) return Status::Abort(ECANCELED, "shutdown before drain");
   session_->PauseReceive();
 
   StatfsWakeupLoop wakeup;
   wakeup.Start(options_.mountpoint, options_.statfs_interval_ms,
                options_.statfs_wakeup_fn);
-  int rc = session_->WaitDrained(options_.drain_timeout_ms);
+  uint32_t remaining = options_.drain_timeout_ms;
+  int rc = -1;
+  while (!StopRequested()) {
+    const auto slice = std::min(remaining, 200u);
+    rc = session_->WaitDrained(slice);
+    if (rc != -1 || remaining == slice) break;
+    remaining -= slice;
+  }
 
+  // statfs may be queued behind the paused session until resume or takeover.
+  // Joining here would deadlock both paths.
+  wakeup.StopAndDetach();
   if (rc != 0) {
-    // Leave the session paused; the caller's AbortHandover() does the single
-    // ResumeReceive() (and state rollback). The statfs wakeup thread may itself
-    // be blocked in a FUSE statfs request queued behind the paused session.
-    // Never join it here: on timeout that can deadlock the controller before it
-    // sends kNack/resumes receive. Stop it and detach; after ResumeReceive()
-    // serves the pending statfs, the thread observes stop_ and exits.
-    wakeup.StopAndDetach();
+    if (StopRequested())
+      return Status::Abort(ECANCELED, "shutdown during drain");
     return Status::Internal(
         fmt::format("wait_drained failed rc={} (0=ok, -1=timeout)", rc));
   }
-
-  // Drained: the wakeup thread may be blocked in a statfs the paused session
-  // will no longer serve. Detach it; it holds no FuseServer references and
-  // exits once the new process serves the pending statfs, or with this process
-  // on commit.
-  wakeup.StopAndDetach();
   return Status::OK();
 }
 
@@ -244,8 +283,6 @@ void HandoverController::AbortHandover(const Status& status) {
   const pid_t new_pid = peer_->PeerPid();  // cleared by NotifyHandoverAbort
   peer_->NotifyHandoverAbort();
   session_->ResumeReceive();
-  UpgradeStateStore::GetInstance().UpdateFuseState(
-      FuseUpgradeState::kFuseNormal);
   LOG(ERROR) << "hot-upgrade: abort handover, old process keeps serving, "
              << "new_pid: " << new_pid << ", status: " << status.ToString();
 }

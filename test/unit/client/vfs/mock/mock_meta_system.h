@@ -96,6 +96,11 @@ class MockMetaSystem : public MetaSystem {
               (ContextSPtr ctx, Ino ino, int mode, uint64_t offset,
                uint64_t length),
               (override));
+  MOCK_METHOD(Status, CopyFileRange,
+              (ContextSPtr ctx, Ino src_ino, uint64_t src_off, Ino dst_ino,
+               uint64_t dst_off, uint64_t len, uint32_t flags,
+               uint64_t* bytes_copied),
+              (override));
   MOCK_METHOD(Status, SetXattr,
               (ContextSPtr ctx, Ino ino, const std::string& name,
                const std::string& value, int flags),

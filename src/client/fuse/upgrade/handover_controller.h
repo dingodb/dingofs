@@ -55,6 +55,7 @@ class HandoverController {
 
   void Start();
 
+  void RequestStop();
   void Stop();
 
   void SetCheckpoint(HandoverCheckpoint checkpoint);
@@ -65,6 +66,9 @@ class HandoverController {
   class HandoverRequestEvent;
 
   bool WaitForRequest();
+  bool StopRequested() const {
+    return shutdown_.load() || session_->IsExited();
+  }
 
   void Run();
 
@@ -83,9 +87,9 @@ class HandoverController {
   std::mutex checkpoint_mutex_;
   HandoverCheckpoint checkpoint_;
 
+  std::atomic<bool> shutdown_{false};
   std::unique_ptr<HandoverRequestEvent> request_event_;
   std::thread thread_;
-  std::atomic<bool> shutdown_{false};
   std::atomic<bool> started_{false};
 };
 

@@ -14,21 +14,27 @@
  * limitations under the License.
  */
 
-#include "client/fuse/upgrade/handover_server.h"
-
 #include <gtest/gtest.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <future>
 #include <memory>
 #include <string>
 #include <thread>
 
 #include "butil/files/scoped_file.h"
+#include "butil/synchronization/waitable_event.h"
+#include "butil/time/time.h"
 #include "client/fuse/upgrade/handover_channel.h"
+#include "client/fuse/upgrade/handover_server.h"
 #include "glog/logging.h"
+#include "utils/scoped_cleanup.h"
 
 #define FUSE_USE_VERSION 317
 #include "fuse_lowlevel.h"  // struct fuse_buf
@@ -62,8 +68,15 @@ class HandoverServerTest : public ::testing::Test {
   }
 
   std::unique_ptr<HandoverServer> MakeServer() {
-    return std::make_unique<HandoverServer>(
+    auto server = std::make_unique<HandoverServer>(
         socket_path_, [this]() { return pipefd_[0]; }, &init_buf_);
+    server->SetOnHandoverReady([this] { offered_.Signal(); });
+    return server;
+  }
+
+  // recvmsg can return before the accept loop publishes the offer.
+  bool WaitForOffer() {
+    return offered_.TimedWait(butil::TimeDelta::FromSeconds(5));
   }
 
   int Connect(butil::ScopedFD* comm) {
@@ -75,6 +88,15 @@ class HandoverServerTest : public ::testing::Test {
     return fd;
   }
 
+  void Prepare(HandoverServer* server, butil::ScopedFD* comm) {
+    butil::ScopedFD fd(Connect(comm));
+    ASSERT_GT(fd.get(), 2);
+    ASSERT_TRUE(SendHandoverMessage(comm->get(), HandoverMessage::kPrepare));
+    ASSERT_TRUE(WaitForOffer());
+    ASSERT_TRUE(server->WaitHandoverPrepare());
+  }
+
+  butil::WaitableEvent offered_{false, false};
   std::string socket_path_;
   int pipefd_[2];
   std::string init_data_;
@@ -126,6 +148,45 @@ TEST_F(HandoverServerTest, OnHandoverReadyFiresAfterSendFd) {
             std::future_status::ready);
 }
 
+TEST_F(HandoverServerTest,
+       WaitPrepareRejectedWhileSendingAndFailedSendClosesPeer) {
+  std::promise<void> sending;
+  std::promise<void> release;
+  HandoverServer server(
+      socket_path_,
+      [&] {
+        sending.set_value();
+        EXPECT_EQ(release.get_future().wait_for(std::chrono::seconds(5)),
+                  std::future_status::ready);
+        return -1;
+      },
+      &init_buf_);
+  server.Start();
+
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  ASSERT_LT(socket_path_.size(), sizeof(addr.sun_path));
+  strcpy(addr.sun_path, socket_path_.c_str());
+  butil::ScopedFD peer(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  ASSERT_TRUE(peer.is_valid());
+  ASSERT_EQ(
+      connect(peer.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+  ASSERT_EQ(sending.get_future().wait_for(std::chrono::seconds(2)),
+            std::future_status::ready);
+  auto prepare = std::async(std::launch::async,
+                            [&] { return server.WaitHandoverPrepare(); });
+  EXPECT_EQ(prepare.wait_for(std::chrono::seconds(1)),
+            std::future_status::ready);
+  release.set_value();
+  EXPECT_FALSE(prepare.get());
+
+  pollfd pfd{peer.get(), POLLIN, 0};
+  ASSERT_EQ(poll(&pfd, 1, 1000), 1);
+  char byte;
+  EXPECT_EQ(recv(peer.get(), &byte, 1, MSG_DONTWAIT), 0);
+  EXPECT_EQ(server.PeerPid(), -1);
+}
+
 TEST_F(HandoverServerTest, CloseClientFdDoesNotCloseNewerConnection) {
   auto server = MakeServer();
   server->Start();
@@ -133,6 +194,7 @@ TEST_F(HandoverServerTest, CloseClientFdDoesNotCloseNewerConnection) {
   butil::ScopedFD comm1;
   butil::ScopedFD fd1(Connect(&comm1));
   ASSERT_GT(fd1.get(), 2);
+  ASSERT_TRUE(WaitForOffer());
   comm1.reset();
 
   // Pause the old waiter at its error log, just before it closes its fd.
@@ -169,7 +231,9 @@ TEST_F(HandoverServerTest, CloseClientFdDoesNotCloseNewerConnection) {
   ASSERT_FALSE(old_prepare.get());
 
   ASSERT_TRUE(SendHandoverMessage(comm2.get(), HandoverMessage::kPrepare));
+  ASSERT_TRUE(WaitForOffer());
   ASSERT_TRUE(server->WaitHandoverPrepare());
+  ASSERT_TRUE(server->TryBeginCheckpoint());
   ASSERT_TRUE(server->NotifyReadyToExit());
   HandoverMessage reply;
   ASSERT_TRUE(RecvHandoverMessage(comm2.get(), &reply));
@@ -182,6 +246,7 @@ TEST_F(HandoverServerTest, StopInterruptsPartialPrepare) {
   butil::ScopedFD comm;
   butil::ScopedFD fd(Connect(&comm));
   ASSERT_GT(fd.get(), 2);
+  ASSERT_TRUE(WaitForOffer());
   ASSERT_TRUE(SendAll(comm.get(), "D", 1));
 
   auto prepare = std::async(std::launch::async,
@@ -196,7 +261,7 @@ TEST_F(HandoverServerTest, StopInterruptsPartialPrepare) {
 }
 
 // A second connector while the first handover is still live (fail-closed):
-// IsHandoverInFlight() sees a live peer and rejects, so the second gets no fd.
+// The live offer prevents a second connector from receiving the device fd.
 TEST_F(HandoverServerTest, ConcurrentConnectionRejected) {
   auto server = MakeServer();
   server->Start();
@@ -208,7 +273,8 @@ TEST_F(HandoverServerTest, ConcurrentConnectionRejected) {
   int fd1 = GetFuseFd(socket_path_.c_str(), buf1, sizeof(buf1), &real1, &comm1);
   ASSERT_GT(fd1, 2);
 
-  // Second connector: server rejects (closes without SendFd) -> GetFd EOF -> -1.
+  // Second connector: server rejects (closes without SendFd) -> GetFd EOF ->
+  // -1.
   char buf2[128] = {0};
   size_t real2 = 0;
   int comm2 = -1;
@@ -228,35 +294,32 @@ TEST_F(HandoverServerTest, CommittedRejectsLateConnection) {
   auto server = MakeServer();
   server->Start();
 
-  // new-side peer: take over, then run the kPrepare -> kReadyToExit handshake.
-  // Signal once connected so the controller side reads kPrepare only after
-  // client_fd_ is set.
   std::promise<void> connected;
-  std::thread peer([&]() {
-    char buf[128] = {0};
-    size_t real = 0;
-    int comm = -1;
-    int fuse_fd =
-        GetFuseFd(socket_path_.c_str(), buf, sizeof(buf), &real, &comm);
-    ASSERT_GT(fuse_fd, 2);
+  std::thread peer([&] {
+    butil::ScopedFD comm;
+    butil::ScopedFD fd(Connect(&comm));
+    ASSERT_GT(fd.get(), 2);
     connected.set_value();
-
-    ASSERT_TRUE(SendHandoverMessage(comm, HandoverMessage::kPrepare));
+    ASSERT_TRUE(SendHandoverMessage(comm.get(), HandoverMessage::kPrepare));
     HandoverMessage msg;
-    ASSERT_TRUE(RecvHandoverMessage(comm, &msg));
+    ASSERT_TRUE(RecvHandoverMessage(comm.get(), &msg));
     EXPECT_EQ(msg, HandoverMessage::kReadyToExit);
-
-    close(fuse_fd);
-    close(comm);
+  });
+  auto join_peer = MakeScopedCleanup([&] {
+    // Release a blocked reader even if a controller assertion fails.
+    server->Stop();
+    server->FinishStop();
+    peer.join();
   });
 
-  // Test thread plays the controller's peer-facing calls.
-  connected.get_future().wait();
-  ASSERT_TRUE(server->WaitHandoverPrepare());  // reads kPrepare
-  ASSERT_TRUE(server->NotifyReadyToExit());    // commits and sends ready
-  peer.join();
+  ASSERT_EQ(connected.get_future().wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
+  ASSERT_TRUE(WaitForOffer());
+  ASSERT_TRUE(server->WaitHandoverPrepare());
+  ASSERT_TRUE(server->TryBeginCheckpoint());
+  ASSERT_TRUE(server->NotifyReadyToExit());
 
-  // committed_ is now set: a fresh connector is rejected regardless of state.
+  // A committed server must reject every subsequent connection.
   char buf2[128] = {0};
   size_t real2 = 0;
   int comm2 = -1;
@@ -265,6 +328,154 @@ TEST_F(HandoverServerTest, CommittedRejectsLateConnection) {
 
   if (comm2 >= 0) close(comm2);
   server->Stop();
+}
+
+TEST_F(HandoverServerTest, RestartAfterCommitAcceptsNewHandover) {
+  auto server = MakeServer();
+  for (int i = 0; i < 2; ++i) {
+    server->Start();
+    butil::ScopedFD comm;
+    ASSERT_NO_FATAL_FAILURE(Prepare(server.get(), &comm));
+    ASSERT_TRUE(server->TryBeginCheckpoint());
+    ASSERT_TRUE(server->NotifyReadyToExit());
+    HandoverMessage msg;
+    ASSERT_TRUE(RecvHandoverMessage(comm.get(), &msg));
+    EXPECT_EQ(msg, HandoverMessage::kReadyToExit);
+    server->Stop();
+  }
+}
+
+TEST_F(HandoverServerTest, StopClosesOfferedPeerWithoutDestructor) {
+  auto server = MakeServer();
+  server->Start();
+  butil::ScopedFD comm;
+  butil::ScopedFD fd(Connect(&comm));
+  ASSERT_GT(fd.get(), 2);
+  ASSERT_TRUE(WaitForOffer());
+  server->Stop();
+  char byte;
+  EXPECT_EQ(recv(comm.get(), &byte, 1, MSG_DONTWAIT), 0);
+}
+
+TEST_F(HandoverServerTest,
+       StopUnlinksOwnedSocketAndDestructorDoesNotUnlinkReplacement) {
+  auto first = MakeServer();
+  first->Start();
+  ASSERT_EQ(access(socket_path_.c_str(), F_OK), 0);
+  first->Stop();
+  ASSERT_EQ(access(socket_path_.c_str(), F_OK), -1);
+  EXPECT_EQ(errno, ENOENT);
+  auto replacement = MakeServer();
+  replacement->Start();
+  first.reset();
+  butil::ScopedFD comm;
+  butil::ScopedFD fd(Connect(&comm));
+  EXPECT_GT(fd.get(), 2);
+}
+
+TEST_F(HandoverServerTest, StartRecoversStaleUnlistenedSocket) {
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  ASSERT_LT(socket_path_.size(), sizeof(addr.sun_path));
+  strcpy(addr.sun_path, socket_path_.c_str());
+  butil::ScopedFD stale(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  ASSERT_TRUE(stale.is_valid());
+  ASSERT_EQ(bind(stale.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+            0);
+  stale.reset();
+  ASSERT_EQ(access(socket_path_.c_str(), F_OK), 0);
+
+  auto server = MakeServer();
+  server->Start();
+  butil::ScopedFD comm;
+  butil::ScopedFD fd(Connect(&comm));
+  ASSERT_GT(fd.get(), 2);
+  EXPECT_EQ(server->PeerPid(), getpid());
+}
+
+TEST_F(HandoverServerTest, FailedBindLeavesExistingListenerIntact) {
+  auto owner = MakeServer();
+  owner->Start();
+  {
+    auto contender = MakeServer();
+    contender->Start();
+  }
+  butil::ScopedFD comm;
+  butil::ScopedFD fd(Connect(&comm));
+  EXPECT_GT(fd.get(), 2);
+  EXPECT_EQ(owner->PeerPid(), getpid());
+}
+
+TEST_F(HandoverServerTest, PreparedDeadPeerCannotBeReplacedBySecondConnector) {
+  auto server = MakeServer();
+  server->Start();
+  butil::ScopedFD comm;
+  ASSERT_NO_FATAL_FAILURE(Prepare(server.get(), &comm));
+  comm.reset();
+  butil::ScopedFD rejected(Connect(&comm));
+  EXPECT_FALSE(rejected.is_valid());
+  server->NotifyHandoverAbort();
+  butil::ScopedFD next(Connect(&comm));
+  EXPECT_GT(next.get(), 2);
+}
+
+TEST_F(HandoverServerTest, TryBeginCheckpointRejectsDeadPeerAndShutdown) {
+  auto server = MakeServer();
+  server->Start();
+  butil::ScopedFD comm;
+  ASSERT_NO_FATAL_FAILURE(Prepare(server.get(), &comm));
+  comm.reset();
+  EXPECT_FALSE(server->TryBeginCheckpoint());
+  server->NotifyHandoverAbort();
+
+  ASSERT_NO_FATAL_FAILURE(Prepare(server.get(), &comm));
+  server->Stop();
+  EXPECT_FALSE(server->TryBeginCheckpoint());
+  server->NotifyHandoverAbort();
+  HandoverMessage msg;
+  ASSERT_TRUE(RecvHandoverMessage(comm.get(), &msg));
+  EXPECT_EQ(msg, HandoverMessage::kNack);
+}
+
+TEST_F(HandoverServerTest, PreparedPeerCannotCommitWithoutCheckpoint) {
+  auto server = MakeServer();
+  server->Start();
+  butil::ScopedFD comm;
+  ASSERT_NO_FATAL_FAILURE(Prepare(server.get(), &comm));
+  EXPECT_FALSE(server->NotifyReadyToExit());
+  ASSERT_TRUE(server->TryBeginCheckpoint());
+  ASSERT_TRUE(server->NotifyReadyToExit());
+  HandoverMessage msg;
+  ASSERT_TRUE(RecvHandoverMessage(comm.get(), &msg));
+  EXPECT_EQ(msg, HandoverMessage::kReadyToExit);
+}
+
+TEST_F(HandoverServerTest, CheckpointPeerSurvivesStopAndDeliversReady) {
+  auto server = MakeServer();
+  server->Start();
+  butil::ScopedFD comm;
+  ASSERT_NO_FATAL_FAILURE(Prepare(server.get(), &comm));
+  ASSERT_TRUE(server->TryBeginCheckpoint());
+  server->Stop();
+  ASSERT_TRUE(server->NotifyReadyToExit());
+  HandoverMessage msg;
+  ASSERT_TRUE(RecvHandoverMessage(comm.get(), &msg));
+  EXPECT_EQ(msg, HandoverMessage::kReadyToExit);
+}
+
+TEST_F(HandoverServerTest, ReadySendFailureDoesNotLeavePeerOpen) {
+  auto server = MakeServer();
+  server->Start();
+  butil::ScopedFD comm;
+  ASSERT_NO_FATAL_FAILURE(Prepare(server.get(), &comm));
+  ASSERT_TRUE(server->TryBeginCheckpoint());
+  server->Stop();
+  // Refuse READY but keep our write half usable to detect a leaked peer.
+  ASSERT_EQ(shutdown(comm.get(), SHUT_RD), 0);
+  EXPECT_FALSE(server->NotifyReadyToExit());
+  EXPECT_EQ(server->PeerPid(), -1);
+  EXPECT_EQ(send(comm.get(), "x", 1, MSG_NOSIGNAL), -1);
+  EXPECT_EQ(errno, EPIPE);
 }
 
 }  // namespace fuse

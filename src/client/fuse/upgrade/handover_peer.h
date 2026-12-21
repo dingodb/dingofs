@@ -28,6 +28,8 @@ class HandoverPeer {
   virtual ~HandoverPeer() = default;
 
   virtual bool WaitHandoverPrepare() = 0;
+  // Pins the prepared peer across shutdown for irreversible teardown.
+  virtual bool TryBeginCheckpoint() = 0;
   virtual bool NotifyReadyToExit() = 0;
   virtual void NotifyHandoverAbort() = 0;
 

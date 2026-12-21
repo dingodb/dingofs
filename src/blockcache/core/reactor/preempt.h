@@ -31,8 +31,10 @@ struct PreemptMonitor {
   uint32_t flag_mask = 0;
 };
 
-constinit inline thread_local PreemptMonitor
-    __attribute__((tls_model("initial-exec"))) tls_preempt_monitor{};
+// Do not force tls_model("initial-exec"): any shared library linking this
+// header would gain DF_STATIC_TLS and fail dlopen under glibc once its
+// PT_TLS exceeds the static surplus; executables still relax to local-exec.
+constinit inline thread_local PreemptMonitor tls_preempt_monitor{};
 
 [[gnu::always_inline]] inline bool NeedPreempt() {
   const PreemptMonitor& m = tls_preempt_monitor;
