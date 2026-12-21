@@ -25,18 +25,23 @@
 
 #define FUSE_USE_VERSION 317
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <charconv>
 #include <csignal>
 #include <cstddef>
-#include <fstream>
+#include <sstream>
+#include <string>
 #include <unordered_map>
 
+#include "butil/files/scoped_file.h"
 #include "common/const.h"
 #include "common/types.h"
 #include "fuse3/fuse_opt.h"
@@ -66,14 +71,32 @@ inline int FuseAddOpts(struct fuse_args* args, const char* arg_value) {
   return 0;
 }
 
-// Get file inode number
-inline int GetFileInode(const std::string& file_name) {
-  struct stat file_info;
+inline int StatMountpointInode(const std::string& path, ino_t* out_ino) {
+  struct stat sb;
+  if (stat(path.c_str(), &sb) == -1) return -1;
 
-  if (stat(file_name.c_str(), &file_info) == 0) {
-    return file_info.st_ino;
+  // Cached root attributes can outlive a crashed FUSE daemon. Force a fresh
+  // lookup before treating the mount as a candidate for handover.
+  if (sb.st_ino == dingofs::kRootIno) {
+    struct statx stx {};
+    // glibc's statx emulation can translate ENOSYS to EINVAL for FORCE_SYNC.
+    if (::syscall(SYS_statx, AT_FDCWD, path.c_str(), AT_STATX_FORCE_SYNC,
+                  STATX_INO, &stx) == 0) {
+      if (out_ino) {
+        *out_ino = (stx.stx_mask & STATX_INO) != 0
+                       ? static_cast<ino_t>(stx.stx_ino)
+                       : sb.st_ino;
+      }
+      return 0;
+    }
+    if (errno != ENOSYS) return -1;
+
+    // Without statx, statfs still probes the connection.
+    struct statfs sfs;
+    if (statfs(path.c_str(), &sfs) == -1) return -1;
   }
-  return -1;
+  if (out_ino) *out_ino = sb.st_ino;
+  return 0;
 }
 
 /**
@@ -85,14 +108,33 @@ inline int GetFileInode(const std::string& file_name) {
  * @param filename path of .stats file
  */
 inline std::unordered_map<std::string, std::string> LoadDingoRunTimeData(
-    const std::string& filename) {
-  std::unordered_map<std::string, std::string> result;
-  std::ifstream file(filename);
+    const std::string& filename, int* io_errno = nullptr) {
+  if (io_errno) *io_errno = 0;
+  int raw_fd = -1;
+  do {
+    raw_fd = ::open(filename.c_str(), O_RDONLY | O_CLOEXEC);
+  } while (raw_fd < 0 && errno == EINTR);
+  if (raw_fd < 0) {
+    if (io_errno) *io_errno = errno;
+    return {};
+  }
+  butil::ScopedFD fd(raw_fd);
 
-  if (!file.is_open()) {
-    return result;
+  std::string contents;
+  char buffer[4096];
+  for (;;) {
+    const ssize_t n = ::read(fd.get(), buffer, sizeof(buffer));
+    if (n == 0) break;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      if (io_errno) *io_errno = errno;
+      return {};
+    }
+    contents.append(buffer, static_cast<size_t>(n));
   }
 
+  std::unordered_map<std::string, std::string> result;
+  std::istringstream file(contents);
   const std::string delimiter = ":";
   std::string line;
   while (std::getline(file, line)) {
@@ -113,8 +155,9 @@ inline std::unordered_map<std::string, std::string> LoadDingoRunTimeData(
 
 // Both fields must describe the same generation of the mount.
 inline int LoadDingoHandoverInfo(const std::string& filename,
-                                 std::string* comm_path) {
-  const auto data = LoadDingoRunTimeData(filename);
+                                 std::string* comm_path,
+                                 int* io_errno = nullptr) {
+  const auto data = LoadDingoRunTimeData(filename, io_errno);
   if (comm_path) {
     const auto path = data.find(kFdCommPathKey);
     *comm_path = path == data.end() ? "" : TrimChars(path->second, "\"");
@@ -147,10 +190,8 @@ inline std::string GetFdCommFileName(const std::string& filename) {
  * @param mountpoint dingo-client mountpoint
  */
 inline bool CanShutdownGracefully(const std::string& mountpoint) {
-  if (GetFileInode(mountpoint) != dingofs::kRootIno) {
-    return false;
-  }
-  return true;
+  ino_t ino;
+  return StatMountpointInode(mountpoint, &ino) == 0 && ino == dingofs::kRootIno;
 }
 
 // Avoid detaching a replacement mount if the original connection is gone

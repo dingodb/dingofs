@@ -15,16 +15,20 @@
  */
 
 #include <fcntl.h>
+#include <gflags/gflags_declare.h>
 #include <gtest/gtest.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <fstream>
 #include <future>
 #include <string>
+#include <utility>
 
 #include "butil/files/scoped_file.h"
 #include "butil/files/scoped_temp_dir.h"
@@ -40,6 +44,10 @@
 namespace dingofs {
 namespace client {
 namespace fuse {
+
+DECLARE_uint32(fuse_fd_get_max_retries);
+DECLARE_uint32(fuse_fd_get_retry_interval_ms);
+
 namespace {
 
 std::atomic<unsigned> sighup_count{0};
@@ -136,6 +144,85 @@ class HandoverClientTest : public ::testing::Test {
   FuseUpgradeState previous_state_ =
       UpgradeStateStore::GetInstance().GetFuseState();
 };
+
+TEST_F(HandoverClientTest, MountpointInodeMatchesStat) {
+  const std::string& path = mount_.path().value();
+  struct stat sb;
+  ASSERT_EQ(stat(path.c_str(), &sb), 0);
+  ino_t ino = 0;
+  ASSERT_EQ(StatMountpointInode(path, &ino), 0);
+  EXPECT_EQ(ino, sb.st_ino);
+  EXPECT_EQ(StatMountpointInode(path, nullptr), 0);
+
+  const auto missing = mount_.path().Append("missing").value();
+  EXPECT_EQ(StatMountpointInode(missing, &ino), -1);
+  EXPECT_EQ(errno, ENOENT);
+}
+
+TEST_F(HandoverClientTest, StatsLoadersReportOpenAndReadErrors) {
+  const auto stats = mount_.path().Append(kStatsName).value();
+  std::string comm_path;
+  auto check_error = [&](const std::string& path, int expected) {
+    int error = 0;
+    EXPECT_TRUE(LoadDingoRunTimeData(path, &error).empty());
+    EXPECT_EQ(error, expected);
+    error = 0;
+    comm_path = "stale";
+    EXPECT_EQ(LoadDingoHandoverInfo(path, &comm_path, &error), -1);
+    EXPECT_EQ(error, expected);
+    EXPECT_TRUE(comm_path.empty());
+  };
+  check_error(stats, ENOENT);
+  check_error(mount_.path().value(), EISDIR);
+
+  ASSERT_NO_FATAL_FAILURE(WriteStats(socket_path_));
+  int error = ENOENT;
+  const auto data = LoadDingoRunTimeData(stats, &error);
+  EXPECT_EQ(error, 0);
+  EXPECT_EQ(data.at("pid"), std::to_string(getpid()));
+  EXPECT_EQ(data.at(kFdCommPathKey), "\"" + socket_path_ + "\"");
+  error = EISDIR;
+  EXPECT_EQ(LoadDingoHandoverInfo(stats, &comm_path, &error), getpid());
+  EXPECT_EQ(error, 0);
+  EXPECT_EQ(comm_path, socket_path_);
+}
+
+auto SetImmediateRetries(uint32_t max_retries) {
+  const auto retries =
+      std::exchange(FLAGS_fuse_fd_get_max_retries, max_retries);
+  const auto interval_ms =
+      std::exchange(FLAGS_fuse_fd_get_retry_interval_ms, 0);
+  return MakeScopedCleanup([=] {
+    FLAGS_fuse_fd_get_max_retries = retries;
+    FLAGS_fuse_fd_get_retry_interval_ms = interval_ms;
+  });
+}
+
+TEST_F(HandoverClientTest, TakeOverFailsFastOnEnotconn) {
+  auto restore = SetImmediateRetries(1000);
+  int calls = 0;
+  HandoverClient client({}, [&](const std::string&, std::string*, int* error) {
+    ++calls;
+    *error = ENOTCONN;
+    return -1;
+  });
+  EXPECT_EQ(client.TakeOver(mount_.path().value(), &received_), -1);
+  EXPECT_EQ(errno, ENOTCONN);
+  EXPECT_EQ(calls, 1);
+}
+
+TEST_F(HandoverClientTest, TakeOverRetriesOnTransientEnoent) {
+  auto restore = SetImmediateRetries(2);
+  int calls = 0;
+  HandoverClient client({}, [&](const std::string&, std::string*, int* error) {
+    ++calls;
+    *error = ENOENT;
+    return -1;
+  });
+  EXPECT_EQ(client.TakeOver(mount_.path().value(), &received_), -1);
+  EXPECT_EQ(errno, ESRCH);
+  EXPECT_EQ(calls, 3);
+}
 
 TEST_F(HandoverClientTest, EmptyCommPathFailsCleanlyWithoutCrash) {
   ASSERT_NO_FATAL_FAILURE(WriteStats());
