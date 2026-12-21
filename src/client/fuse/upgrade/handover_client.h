@@ -32,7 +32,11 @@ namespace fuse {
 // HandoverServer.
 class HandoverClient {
  public:
-  explicit HandoverClient(std::function<bool()> cancel_requested = {});
+  using EndpointLoader =
+      std::function<int(const std::string&, std::string*, int*)>;
+
+  explicit HandoverClient(std::function<bool()> cancel_requested = {},
+                          EndpointLoader endpoint_loader = {});
 
   // Take over the mount served by an old dingo-client. On success returns the
   // received /dev/fuse fd (> 2) and fills init_msg with the old's INIT message;
@@ -59,6 +63,7 @@ class HandoverClient {
   bool Handshake(int comm_fd, int old_pid);
 
   std::function<bool()> cancel_requested_;
+  EndpointLoader endpoint_loader_;
 };
 
 }  // namespace fuse
