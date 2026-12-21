@@ -52,8 +52,11 @@ DEFINE_uint32(fuse_fd_get_retry_interval_ms, 100,
               "dingo-client during smooth upgrade");
 DEFINE_validator(fuse_fd_get_retry_interval_ms, brpc::PassValidate);
 
-HandoverClient::HandoverClient(std::function<bool()> cancel_requested)
-    : cancel_requested_(std::move(cancel_requested)) {}
+HandoverClient::HandoverClient(std::function<bool()> cancel_requested,
+                               EndpointLoader endpoint_loader)
+    : cancel_requested_(std::move(cancel_requested)),
+      endpoint_loader_(endpoint_loader ? std::move(endpoint_loader)
+                                       : LoadDingoHandoverInfo) {}
 
 bool HandoverClient::CancelRequested() const {
   if (!cancel_requested_ || !cancel_requested_()) return false;
@@ -76,8 +79,13 @@ int HandoverClient::FindOldEndpoint(const std::string& stats_file,
                                     std::string* comm_path) {
   for (uint32_t retry = 0;; ++retry) {
     if (CancelRequested()) return -1;
-    int pid = LoadDingoHandoverInfo(stats_file, comm_path);
+    int io_errno = 0;
+    const int pid = endpoint_loader_(stats_file, comm_path, &io_errno);
     if (pid > 0) return pid;
+    if (io_errno == ENOTCONN) {
+      errno = ENOTCONN;
+      return -1;
+    }
     if (retry >= FLAGS_fuse_fd_get_max_retries) {
       errno = ESRCH;
       return -1;
@@ -150,12 +158,20 @@ int HandoverClient::TakeOver(const std::string& mountpoint,
 
   std::string comm_path;
   const int pid = FindOldEndpoint(stats_file, &comm_path);
-  if ((pid <= 0 && errno == ECANCELED) || CancelRequested()) return -1;
   if (pid <= 0) {
-    LOG(ERROR) << "hot-upgrade: find old process pid failed, filepath="
-               << stats_file;
+    const int error = errno;
+    if (error == ECANCELED) return -1;
+    if (error == ENOTCONN) {
+      PLOG(ERROR) << "hot-upgrade: mount endpoint disconnected, filepath="
+                  << stats_file;
+    } else {
+      LOG(ERROR) << "hot-upgrade: find old process pid failed, filepath="
+                 << stats_file;
+    }
+    errno = error;
     return -1;
   }
+  if (CancelRequested()) return -1;
 
   LOG(INFO) << "hot-upgrade: found old process, old_pid: " << pid;
 
