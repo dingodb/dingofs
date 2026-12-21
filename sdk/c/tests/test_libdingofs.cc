@@ -32,12 +32,14 @@
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <set>
 #include <string>
 #include <sys/stat.h>
@@ -69,6 +71,18 @@ static int g_skip = 0;
         if (_a != _e) {                                                 \
             printf("[ FAIL ] %s — expected %d, got %d\n",              \
                    (name), _e, _a);                                     \
+            ++g_fail;                                                   \
+            return;                                                     \
+        }                                                               \
+    } while (0)
+
+#define EXPECT_EQ_I64(name, actual, expected)                           \
+    do {                                                                \
+        const int64_t _a = (actual);                                    \
+        const int64_t _e = (expected);                                  \
+        if (_a != _e) {                                                 \
+            printf("[ FAIL ] %s — expected %" PRId64 ", got %" PRId64  \
+                   "\n", (name), _e, _a);                               \
             ++g_fail;                                                   \
             return;                                                     \
         }                                                               \
@@ -565,6 +579,43 @@ static void test_zero_byte_write_checks_inode() {
     EXPECT_EQ(name, dingofs_unlink(h, "/zero"), 0);
     // Mock Unlink removes the inode immediately; 0-byte Write must still fail.
     EXPECT_EQ(name, dingofs_write(h, fd, "", 0), -ENOENT);
+    EXPECT_EQ(name, dingofs_close(h, fd), 0);
+    PASS(name);
+}
+
+static void test_offset_bounds() {
+    const char* name = "offset_bounds";
+    MockMount mount;
+    EXPECT_EQ(name, mount.result, 0);
+    auto h = mount.h;
+    int fd = dingofs_open(h, "/offset", O_CREAT | O_RDWR, 0644);
+    EXPECT_EQ(name, fd >= 3, true);
+    EXPECT_EQ(name, dingofs_write(h, fd, "abc", 3), 3);
+    EXPECT_EQ_I64(name, dingofs_lseek(h, fd, 1, SEEK_SET), 1);
+
+    const off_t offsets[] = {-1, -8, std::numeric_limits<off_t>::min()};
+    for (off_t offset : offsets) {
+        char buf[16] = {};
+        EXPECT_EQ(name, dingofs_pread(h, fd, buf, sizeof(buf), offset),
+                  -EINVAL);
+        EXPECT_EQ_I64(name, dingofs_lseek(h, fd, 0, SEEK_CUR), 1);
+        EXPECT_EQ(name, dingofs_pwrite(h, fd, buf, sizeof(buf), offset),
+                  -EINVAL);
+        EXPECT_EQ_I64(name, dingofs_lseek(h, fd, 0, SEEK_CUR), 1);
+        EXPECT_EQ(name, dingofs_pread(h, fd, buf, sizeof(buf), 0), 3);
+        EXPECT_EQ(name, memcmp(buf, "abc", 3), 0);
+    }
+
+    EXPECT_EQ_I64(name, dingofs_lseek(h, fd, -2, SEEK_CUR), -EINVAL);
+    EXPECT_EQ_I64(name, dingofs_lseek(h, fd, -4, SEEK_END), -EINVAL);
+    EXPECT_EQ_I64(name, dingofs_lseek(h, fd, 0, SEEK_CUR), 1);
+
+    constexpr off_t kMaxOffset = std::numeric_limits<off_t>::max();
+    EXPECT_EQ_I64(name, dingofs_lseek(h, fd, kMaxOffset, SEEK_END), -EOVERFLOW);
+    EXPECT_EQ_I64(name, dingofs_lseek(h, fd, 0, SEEK_CUR), 1);
+    EXPECT_EQ_I64(name, dingofs_lseek(h, fd, kMaxOffset, SEEK_SET), kMaxOffset);
+    EXPECT_EQ_I64(name, dingofs_lseek(h, fd, 1, SEEK_CUR), -EOVERFLOW);
+    EXPECT_EQ_I64(name, dingofs_lseek(h, fd, 0, SEEK_CUR), kMaxOffset);
     EXPECT_EQ(name, dingofs_close(h, fd), 0);
     PASS(name);
 }
@@ -1177,6 +1228,7 @@ int main(void) {
 
     if (!mds_addrs) {
         test_zero_byte_write_checks_inode();
+        test_offset_bounds();
         test_create_existing_file();
         test_open_directory();
         test_create_retry_lookup();
