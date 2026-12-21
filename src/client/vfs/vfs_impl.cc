@@ -361,7 +361,7 @@ Status VFSImpl::Fallocate(ContextSPtr ctx, Ino ino, int mode, uint64_t offset,
     }
   }
 
-  if (!IsValidFileSize(offset + length)) {
+  if (!IsValidFileRange(offset, length)) {
     return Status::FileTooLarge("file size too large");
   }
 
@@ -402,7 +402,7 @@ Status VFSImpl::CopyFileRange(ContextSPtr ctx, Ino src_ino, uint64_t src_off,
   }
   if (len == 0) return Status::OK();
 
-  if (!IsValidFileSize(src_off + len) || !IsValidFileSize(dst_off + len)) {
+  if (!IsValidFileRange(src_off, len) || !IsValidFileRange(dst_off, len)) {
     return Status::FileTooLarge("file size too large");
   }
 
@@ -677,7 +677,7 @@ Status VFSImpl::Read(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
     return Status::OK();
   }
 
-  if (!IsValidFileSize(offset + size)) {
+  if (!IsValidFileRange(offset, size)) {
     return Status::FileTooLarge("file size too large");
   }
 
@@ -729,7 +729,7 @@ Status VFSImpl::Write(ContextSPtr ctx, Ino ino, const char* buf, uint64_t size,
     return s;
   }
 
-  if (!IsValidFileSize(offset + size)) {
+  if (!IsValidFileRange(offset, size)) {
     return Status::FileTooLarge("file size too large");
   }
 

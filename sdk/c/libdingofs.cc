@@ -23,6 +23,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -728,7 +729,7 @@ ssize_t dingofs_write(uintptr_t h, int fd,
 
 ssize_t dingofs_pread(uintptr_t h, int fd,
                       void* buf, size_t count, off_t offset) {
-    if (!h || !buf) return -EINVAL;
+    if (!h || !buf || offset < 0) return -EINVAL;
     DingoInstance* d = inst(h);
 
     auto fe = acquire_file(d, fd);
@@ -747,7 +748,7 @@ ssize_t dingofs_pread(uintptr_t h, int fd,
 
 ssize_t dingofs_pwrite(uintptr_t h, int fd,
                        const void* buf, size_t count, off_t offset) {
-    if (!h || !buf) return -EINVAL;
+    if (!h || !buf || offset < 0) return -EINVAL;
     DingoInstance* d = inst(h);
 
     auto fe = acquire_file(d, fd);
@@ -776,12 +777,21 @@ off_t dingofs_lseek(uintptr_t h, int fd, off_t offset, int whence) {
     if (whence == SEEK_SET) {
         new_off = offset;
     } else if (whence == SEEK_CUR) {
-        new_off = fe->offset + offset;
+        if (__builtin_add_overflow(fe->offset, offset, &new_off)) {
+            return -EOVERFLOW;
+        }
     } else if (whence == SEEK_END) {
         Attr attr{};
         Status s = d->client.GetAttr(fe->ino, &attr);
         if (!s.ok()) return to_err(s);
-        new_off = static_cast<off_t>(attr.length) + offset;
+        if (attr.length >
+            static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+            return -EOVERFLOW;
+        }
+        if (__builtin_add_overflow(static_cast<off_t>(attr.length), offset,
+                                   &new_off)) {
+            return -EOVERFLOW;
+        }
     } else {
         return -EINVAL;
     }
