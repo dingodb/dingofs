@@ -180,7 +180,9 @@ Future<> Connection::Drain() {
   static constexpr uint64_t kDrainReportNs = 5ull * 1000 * 1000 * 1000;
 
   uint64_t next_report = TimestampNs() + kDrainReportNs;
-  while (inflights() > 0) {
+  // A credit return the failure woke from its wait for a send buffer still
+  // has to resume in here.
+  while (inflights() > 0 || return_credit_inflight_) {
     co_await Yield();
     if (TimestampNs() >= next_report) {
       LOG(ERROR) << "Fail to drain rdma connection in time, recv="

@@ -63,9 +63,16 @@ struct NativeClientCall : InboxWork, public google::protobuf::Closure {
       self->Finish();
       return;
     }
+    // a reply carries the whole range asked for, or nothing when the call
+    // failed on the node
     const butil::IOBuf& attachment = self->cntl.response_attachment();
-    self->copy_bytes = attachment.size() < self->recv.size ? attachment.size()
-                                                           : self->recv.size;
+    if (!attachment.empty() && attachment.size() != self->recv.size) {
+      self->Finish(Status::Internal(
+          "rpc reply carries " + std::to_string(attachment.size()) +
+          " attachment bytes, not " + std::to_string(self->recv.size)));
+      return;
+    }
+    self->copy_bytes = attachment.size();
     ThreadPool* pool = GetGlobalThreadPool();
     if (pool == nullptr || !ThreadPool::ShouldOffload(self->copy_bytes)) {
       attachment.copy_to(self->recv.data, self->copy_bytes);
@@ -94,15 +101,14 @@ struct NativeClientCall : InboxWork, public google::protobuf::Closure {
     static_cast<NativeClientCall*>(base)->Finish();
   }
 
-  void Finish() {
+  void Finish(Status status = Status::OK()) {
     channel->CallFinished();
     if (cntl.Failed()) {
-      promise.SetValue(Status::NetError("Fail to complete an rpc (brpc error " +
-                                        std::to_string(cntl.ErrorCode()) +
-                                        "): " + cntl.ErrorText()));
-    } else {
-      promise.SetValue(Status::OK());
+      status = Status::NetError("Fail to complete an rpc (brpc error " +
+                                std::to_string(cntl.ErrorCode()) +
+                                "): " + cntl.ErrorText());
     }
+    promise.SetValue(std::move(status));
     delete this;
   }
 

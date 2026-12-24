@@ -17,6 +17,8 @@
 #ifndef DINGOFS_BLOCKCACHE_INFINIBAND_CONNECTION_PLUG_H_
 #define DINGOFS_BLOCKCACHE_INFINIBAND_CONNECTION_PLUG_H_
 
+#include <glog/logging.h>
+
 namespace dingofs {
 namespace blockcache {
 namespace infiniband {
@@ -25,7 +27,7 @@ struct PlugList;
 
 class Pluggable {
  public:
-  virtual ~Pluggable() = default;
+  virtual ~Pluggable();  // one that dies plugged leaves the list
 
   Pluggable() = default;
 
@@ -48,10 +50,17 @@ struct PlugList {
   Pluggable* head = nullptr;
 
   void UnplugAll();
+  void Remove(Pluggable* plug);
 };
 
 constinit inline thread_local PlugList tls_plugs;
 inline PlugList& ThisPlugs() { return tls_plugs; }
+
+inline Pluggable::~Pluggable() {
+  if (plugged_) {
+    ThisPlugs().Remove(this);
+  }
+}
 
 inline void Pluggable::Plug() {
   if (plugged_) {
@@ -73,6 +82,21 @@ inline void PlugList::UnplugAll() {
     plug->plugged_ = false;
     plug->Unplug();
     plug = next;
+  }
+}
+
+// Takes a plugged plug off this thread's list without unplugging it.
+inline void PlugList::Remove(Pluggable* plug) {
+  Pluggable** link = &head;
+  while (*link != nullptr && *link != plug) {
+    link = &(*link)->next_;
+  }
+
+  DCHECK(*link == plug) << "plug listed on another thread, or being unplugged";
+  if (*link != nullptr) {
+    *link = plug->next_;
+    plug->next_ = nullptr;
+    plug->plugged_ = false;
   }
 }
 
