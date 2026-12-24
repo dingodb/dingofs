@@ -3347,6 +3347,7 @@ Status SetFsQuotaOperation::Run(TxnUPtr& txn) {
   if (quota_.used_bytes() > 0) fs_quota.set_used_bytes(quota_.used_bytes());
 
   fs_quota.set_version(fs_quota.version() + 1);
+  fs_quota.set_config_version(fs_quota.config_version() + 1);
   txn->Put(key, MetaCodec::EncodeFsQuotaValue(fs_quota));
 
   result_.quota = fs_quota;
@@ -3385,6 +3386,8 @@ Status FlushFsUsageOperation::Run(TxnUPtr& txn) {
     }
   }
 
+  // Usage flush advances only the row version; config_version is reserved for
+  // SetFsQuota so a stale flush cannot hide newer limits from Refresh().
   fs_quota.set_version(fs_quota.version() + 1);
   txn->Put(key, MetaCodec::EncodeFsQuotaValue(fs_quota));
 
@@ -3421,6 +3424,7 @@ Status SetDirQuotaOperation::Run(TxnUPtr& txn) {
   if (quota_.used_bytes() > 0) dir_quota.set_used_bytes(quota_.used_bytes());
 
   dir_quota.set_version(dir_quota.version() + 1);
+  dir_quota.set_config_version(dir_quota.config_version() + 1);
   txn->Put(key, MetaCodec::EncodeDirQuotaValue(dir_quota));
 
   result_.quota = dir_quota;
