@@ -128,18 +128,22 @@ inline Future<Status> SendMessage(Connection* conn, MessageType type) {
   co_return conn->RDMASend(buffer);
 }
 
-// Raises the task quota to 100ms, so a task that reaps completions in place
-// (PollCompletions) is rarely preempted: a preempted task yields even at a
-// ready future. The pollers run at preemption ticks while a task yields in a
-// loop, so a drain then takes up to a tick. Declare it after any FlagSaver
-// and before the ScopedRuntime, which reads the quota when it starts.
-struct LongTaskQuota {
-  LongTaskQuota() { FLAGS_task_quota_us = 100 * 1000; }
+// Keeps a task that reaps completions in place (PollCompletions) from being
+// preempted, which makes it yield even at a ready future: raises the task
+// quota to 100ms, and busy-polls, so no completion wakes an idle reactor
+// through the io_uring. The pollers run at preemption ticks while a task
+// yields in a loop, so a drain then takes up to a tick. Declare it after any
+// FlagSaver and before the ScopedRuntime, which reads these when it starts.
+struct InPlacePolling {
+  InPlacePolling() {
+    FLAGS_task_quota_us = 100 * 1000;
+    FLAGS_poll_mode = true;
+  }
 };
 
 // Reaps this shard's completions in place, without yielding, until none has
 // come for 1ms (for 2ms to 20ms): the tasks they wake stay queued behind the
-// caller. Under a LongTaskQuota.
+// caller. Under InPlacePolling.
 inline void PollCompletions() {
   using Clock = std::chrono::steady_clock;
   InfinibandPoller* poller = ThisInfinibandContext()->poller.get();

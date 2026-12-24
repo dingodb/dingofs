@@ -80,6 +80,7 @@ class Connection {
 
  private:
   friend class InfinibandPoller;  // hands both On* below a reaped completion
+  friend class ConnectionTest;
 
   void StartHeartbeat();
   void SendHeartbeat();

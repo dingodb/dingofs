@@ -109,7 +109,7 @@ class ChannelTest : public ::testing::Test {
   void FailConnection() { channel_->conn_->FailIfIdle(0); }
 
   gflags::FlagSaver flag_saver_;
-  test::LongTaskQuota quota_;
+  test::InPlacePolling polling_;
   ScopedRuntime runtime_;
   ConnectionUPtr server_;
   std::unique_ptr<Channel> channel_;
