@@ -1304,6 +1304,7 @@ TEST_F(FileSystemTest, RenameOverwritesEmptyDirReleasesFsInode) {
   ASSERT_GT(src_ino, 0u);
   ASSERT_GT(dst_ino, 0u);
   ASSERT_EQ(GetFsUsedInodes(fs), base + 2);
+  fs->GetParentMemo().Remeber(dst_ino, kRootIno);
 
   FileSystem::RenameParam rp;
   rp.old_parent = kRootIno;
@@ -1318,6 +1319,8 @@ TEST_F(FileSystemTest, RenameOverwritesEmptyDirReleasesFsInode) {
   EXPECT_EQ(result.deleted_inode.ino(), dst_ino);
   EXPECT_EQ(result.deleted_inode.nlink(), 0u);
   EXPECT_TRUE(fs->GetInodeCache().Get(dst_ino) == nullptr);
+  Ino memo_parent = 0;
+  EXPECT_FALSE(fs->GetParentMemo().GetParent(dst_ino, memo_parent));
 
   Trace trace;
   GetDirStatOperation stat_op(trace, src_out.attr.fs_id(), dst_ino);

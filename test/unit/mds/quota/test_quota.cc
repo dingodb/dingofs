@@ -147,6 +147,12 @@ TEST(QuotaSyncTest, TwoMdsConvergeAfterExpansion) {
   EXPECT_EQ(store_quota.version(), 3u);
   EXPECT_EQ(store_quota.config_version(), 2u);
 
+  // Repeating the limits is not a config change.
+  ASSERT_TRUE(manager_a.SetFsQuota(trace, expanded).ok());
+  ASSERT_TRUE(manager_a.GetFsQuota(trace, true, store_quota).ok());
+  EXPECT_EQ(store_quota.version(), 4u);
+  EXPECT_EQ(store_quota.config_version(), 2u);
+
   // B flushes its pending inode delta after the expansion; the flush must keep
   // the new config rather than reviving the pre-expansion max_bytes.
   ASSERT_TRUE(manager_b.FlushUsage().ok());

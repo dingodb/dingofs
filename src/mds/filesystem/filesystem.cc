@@ -2293,13 +2293,14 @@ Status FileSystem::Rename(Context& ctx, const RenameParam& param, RenameResult& 
 
   auto handle_overwritten_cache = [&]() {
     if (prev_new_dentry.type() == pb::mds::FileType::DIRECTORY) {
+      parent_memo_.Forget(prev_new_dentry.ino());
       if (IsMonoPartition()) {
         partition_cache_.Delete(prev_new_dentry.ino());
       } else {
         NotifyBuddyCleanPartitionCache(prev_new_dentry.ino(), reason);
       }
     }
-    if (result.prev_new_outcome == RenameOperation::OverwrittenOutcome::kPhysicallyDeleted) {
+    if (result.is_prev_new_deleted) {
       DeleteInodeFromCache(prev_new_attr.ino());
     } else {
       UpsertInodeCache(prev_new_attr, reason);
@@ -2356,9 +2357,7 @@ Status FileSystem::Rename(Context& ctx, const RenameParam& param, RenameResult& 
   // to the sub-trash inode), so trash entries are accounted for when
   // CleanTrashTask reclaims them. Hardlinked survivors are still reachable and
   // must not be released here.
-  const bool overwritten_physically_deleted =
-      is_exist_new_dentry && result.prev_new_outcome == RenameOperation::OverwrittenOutcome::kPhysicallyDeleted;
-  if (overwritten_physically_deleted) {
+  if (result.is_prev_new_deleted) {
     int64_t fs_delta_bytes =
         prev_new_attr.type() == pb::mds::FileType::FILE ? -static_cast<int64_t>(prev_new_attr.length()) : 0;
     quota_manager_.AsyncUpdateFsUsage(fs_delta_bytes, -1, reason);

@@ -2718,7 +2718,7 @@ Status RenameOperation::Run(TxnUPtr& txn) {
     }
   }
 
-  OverwrittenOutcome prev_new_outcome = OverwrittenOutcome::kNone;
+  bool is_prev_new_deleted = false;
   if (is_exist_new_dentry) {
     CHECK(prev_new_attr.ino() != 0) << fmt::format("prev new inode is null, old({}/{}) new({}/{}) ino({})", old_parent_,
                                                    old_name_, new_parent_, new_name_, prev_new_dentry.ino());
@@ -2761,7 +2761,6 @@ Status RenameOperation::Run(TxnUPtr& txn) {
       trash_dentry.set_type(prev_new_dentry.type());
       txn->Put(MetaCodec::EncodeDentryKey(fs_id_, trash_.bucket_ino, trash_entry_name),
                MetaCodec::EncodeDentryValue(trash_dentry));
-      prev_new_outcome = OverwrittenOutcome::kMovedToTrash;
 
     } else if (prev_new_dentry.type() == pb::mds::DIRECTORY) {
       // check new dentry is empty
@@ -2787,7 +2786,7 @@ Status RenameOperation::Run(TxnUPtr& txn) {
         txn->Delete(MetaCodec::EncodeDirInodeMutationKey(fs_id_, prev_new_dentry.ino(), i));
       }
       txn->Delete(MetaCodec::EncodeDirStatKey(fs_id_, prev_new_dentry.ino()));
-      prev_new_outcome = OverwrittenOutcome::kPhysicallyDeleted;
+      is_prev_new_deleted = true;
 
     } else {
       // update exist new inode nlink
@@ -2803,9 +2802,7 @@ Status RenameOperation::Run(TxnUPtr& txn) {
         // save delete file info
         txn->Put(MetaCodec::EncodeDelFileKey(fs_id_, prev_new_attr.ino()),
                  MetaCodec::EncodeDelFileValue(prev_new_attr));
-        prev_new_outcome = OverwrittenOutcome::kPhysicallyDeleted;
-      } else {
-        prev_new_outcome = OverwrittenOutcome::kSurvivedHardlink;
+        is_prev_new_deleted = true;
       }
     }
   }
@@ -2874,7 +2871,7 @@ Status RenameOperation::Run(TxnUPtr& txn) {
 
   result_.is_same_parent = is_same_parent;
   result_.is_exist_new_dentry = is_exist_new_dentry;
-  result_.prev_new_outcome = prev_new_outcome;
+  result_.is_prev_new_deleted = is_prev_new_deleted;
 
   return Status::OK();
 }
@@ -3339,6 +3336,22 @@ Status CopyFileRangeOperation::Run(TxnUPtr& txn) {
   return Status::OK();
 }
 
+// Zero fields in update mean "keep". config_version moves only with the limits.
+static void ApplyQuotaUpdate(const QuotaEntry& update, QuotaEntry& quota) {
+  const int64_t old_max_bytes = quota.max_bytes();
+  const int64_t old_max_inodes = quota.max_inodes();
+
+  if (update.max_bytes() > 0) quota.set_max_bytes(update.max_bytes());
+  if (update.max_inodes() > 0) quota.set_max_inodes(update.max_inodes());
+  if (update.used_inodes() > 0) quota.set_used_inodes(update.used_inodes());
+  if (update.used_bytes() > 0) quota.set_used_bytes(update.used_bytes());
+
+  quota.set_version(quota.version() + 1);
+  if (quota.max_bytes() != old_max_bytes || quota.max_inodes() != old_max_inodes) {
+    quota.set_config_version(quota.config_version() + 1);
+  }
+}
+
 Status SetFsQuotaOperation::Run(TxnUPtr& txn) {
   std::string key = MetaCodec::EncodeFsQuotaKey(fs_id_);
   std::string value;
@@ -3355,13 +3368,7 @@ Status SetFsQuotaOperation::Run(TxnUPtr& txn) {
     fs_quota.set_create_time_ns(utils::TimestampNs());
   }
 
-  if (quota_.max_bytes() > 0) fs_quota.set_max_bytes(quota_.max_bytes());
-  if (quota_.max_inodes() > 0) fs_quota.set_max_inodes(quota_.max_inodes());
-  if (quota_.used_inodes() > 0) fs_quota.set_used_inodes(quota_.used_inodes());
-  if (quota_.used_bytes() > 0) fs_quota.set_used_bytes(quota_.used_bytes());
-
-  fs_quota.set_version(fs_quota.version() + 1);
-  fs_quota.set_config_version(fs_quota.config_version() + 1);
+  ApplyQuotaUpdate(quota_, fs_quota);
   txn->Put(key, MetaCodec::EncodeFsQuotaValue(fs_quota));
 
   result_.quota = fs_quota;
@@ -3432,13 +3439,7 @@ Status SetDirQuotaOperation::Run(TxnUPtr& txn) {
     dir_quota.set_create_time_ns(utils::TimestampNs());
   }
 
-  if (quota_.max_bytes() > 0) dir_quota.set_max_bytes(quota_.max_bytes());
-  if (quota_.max_inodes() > 0) dir_quota.set_max_inodes(quota_.max_inodes());
-  if (quota_.used_inodes() > 0) dir_quota.set_used_inodes(quota_.used_inodes());
-  if (quota_.used_bytes() > 0) dir_quota.set_used_bytes(quota_.used_bytes());
-
-  dir_quota.set_version(dir_quota.version() + 1);
-  dir_quota.set_config_version(dir_quota.config_version() + 1);
+  ApplyQuotaUpdate(quota_, dir_quota);
   txn->Put(key, MetaCodec::EncodeDirQuotaValue(dir_quota));
 
   result_.quota = dir_quota;

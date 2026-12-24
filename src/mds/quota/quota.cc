@@ -111,7 +111,8 @@ bool Quota::Check(int64_t byte_delta, int64_t inode_delta) {
 
   if ((quota_.max_bytes > 0 && used_bytes > quota_.max_bytes) ||
       (quota_.max_inodes > 0 && used_inodes > quota_.max_inodes)) {
-    LOG(WARNING) << fmt::format(
+    // every write is rejected once a quota is full, keep it from flooding
+    LOG_EVERY_SECOND(WARNING) << fmt::format(
         "[quota.{}.{}] check fail, uuid({}) version({}) config_version({}) byte_delta({}) used_bytes({}) "
         "max_bytes({}) inode_delta({}) used_inodes({}) max_inodes({}).",
         fs_id_, ino_, quota_.uuid, quota_.version, quota_.config_version, byte_delta, usage.bytes,
@@ -161,19 +162,15 @@ void Quota::Refresh(const QuotaEntry& quota, uint64_t timepoint, const std::stri
     if (quota_.uuid == quota.uuid()) {
       // Config and usage are versioned independently: a usage flush bumps
       // only the row version, so it must not downgrade newer local limits.
-      if (quota_.config_version < quota.config_version()) {
+      const bool is_newer_config = quota_.config_version < quota.config_version();
+      // Equal config version but different limits: trust the store snapshot.
+      config_conflict =
+          quota_.config_version == quota.config_version() &&
+          (quota_.max_bytes.load() != quota.max_bytes() || quota_.max_inodes.load() != quota.max_inodes());
+      if (is_newer_config || config_conflict) {
         quota_.max_bytes = quota.max_bytes();
         quota_.max_inodes = quota.max_inodes();
-        quota_.uuid = quota.uuid();
         quota_.config_version = quota.config_version();
-        quota_.create_time_ns = quota.create_time_ns();
-        is_change = true;
-      } else if (quota_.config_version == quota.config_version() &&
-                 (quota_.max_bytes.load() != quota.max_bytes() || quota_.max_inodes.load() != quota.max_inodes())) {
-        // Equal config version but different limits: trust the store snapshot.
-        config_conflict = true;
-        quota_.max_bytes = quota.max_bytes();
-        quota_.max_inodes = quota.max_inodes();
         is_change = true;
       }
 
