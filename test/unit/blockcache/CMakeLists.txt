@@ -21,6 +21,7 @@ add_subdirectory(runtime)
 add_subdirectory(infiniband)
 add_subdirectory(object)
 add_subdirectory(remote)
+add_subdirectory(store)
 add_subdirectory(utils)
 
 add_executable(test_blockcache
@@ -40,6 +41,7 @@ target_link_libraries(test_blockcache
   $<TARGET_OBJECTS:test_blockcache_infiniband>
   $<TARGET_OBJECTS:test_blockcache_object>
   $<TARGET_OBJECTS:test_blockcache_remote>
+  $<TARGET_OBJECTS:test_blockcache_store>
   $<TARGET_OBJECTS:test_blockcache_utils>
 
   blockcache_api
