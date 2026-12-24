@@ -50,6 +50,8 @@ class Channel final : public blockcache::Channel {
   bool Alive() const override { return conn_ != nullptr && conn_->Alive(); }
 
  private:
+  friend class ChannelTest;
+
   explicit Channel(InfinibandContext* context);
 
   struct Attachment {

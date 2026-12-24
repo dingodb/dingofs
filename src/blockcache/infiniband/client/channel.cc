@@ -235,9 +235,6 @@ Status Channel::OnMessageReceived(ReceiveBuffer* buffer,
     case MessageType::kResponse:
       OnResponseReceived(message);
       break;
-    case MessageType::kRequest:
-      CHECK(false) << "a request arrived at the dialing end";
-      break;
     default:
       LOG(ERROR) << "Fail to dispatch rdma message: unexpected type="
                  << static_cast<int>(message.header->type);

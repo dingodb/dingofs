@@ -124,9 +124,6 @@ Status Session::OnMessageReceived(ReceiveBuffer* buffer,
     case MessageType::kRequest:
       (void)ProcessRequest(buffer, message);
       return Status::OK();
-    case MessageType::kResponse:
-      CHECK(false) << "a response arrived at the serving end";
-      return ToStatus(EPROTO, "dispatch an rdma message");
     default:
       LOG(ERROR) << "Fail to dispatch rdma message: unexpected type="
                  << static_cast<int>(message.header->type);
