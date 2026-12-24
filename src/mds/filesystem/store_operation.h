@@ -1674,6 +1674,13 @@ class RenameOperation : public Operation {
         trash_(std::move(trash)) {};
   ~RenameOperation() override = default;
 
+  enum class OverwrittenOutcome : uint8_t {
+    kNone,
+    kMovedToTrash,
+    kSurvivedHardlink,
+    kPhysicallyDeleted,
+  };
+
   struct Result {
     AttrWithMutation old_parent_attr_with_mutation;
     AttrWithMutation new_parent_attr_with_mutation;
@@ -1685,6 +1692,7 @@ class RenameOperation : public Operation {
 
     bool is_same_parent{false};
     bool is_exist_new_dentry{false};
+    OverwrittenOutcome prev_new_outcome{OverwrittenOutcome::kNone};
   };
 
   OpType GetOpType() const override { return OpType::kRename; }

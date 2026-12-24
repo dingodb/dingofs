@@ -2718,6 +2718,7 @@ Status RenameOperation::Run(TxnUPtr& txn) {
     }
   }
 
+  OverwrittenOutcome prev_new_outcome = OverwrittenOutcome::kNone;
   if (is_exist_new_dentry) {
     CHECK(prev_new_attr.ino() != 0) << fmt::format("prev new inode is null, old({}/{}) new({}/{}) ino({})", old_parent_,
                                                    old_name_, new_parent_, new_name_, prev_new_dentry.ino());
@@ -2760,6 +2761,7 @@ Status RenameOperation::Run(TxnUPtr& txn) {
       trash_dentry.set_type(prev_new_dentry.type());
       txn->Put(MetaCodec::EncodeDentryKey(fs_id_, trash_.bucket_ino, trash_entry_name),
                MetaCodec::EncodeDentryValue(trash_dentry));
+      prev_new_outcome = OverwrittenOutcome::kMovedToTrash;
 
     } else if (prev_new_dentry.type() == pb::mds::DIRECTORY) {
       // check new dentry is empty
@@ -2773,11 +2775,19 @@ Status RenameOperation::Run(TxnUPtr& txn) {
                       fmt::format("new dentry({}/{}) is not empty, child ino({})", new_parent_, new_name_, child_ino));
       }
 
-      // delete exist new inode
+      // Physically delete overwritten empty directory. Mark the returned attr
+      // deleted so post-handle quota/cache logic sees the real outcome.
+      prev_new_attr.set_nlink(0);
+      prev_new_attr.set_ctime(std::max(prev_new_attr.ctime(), time_ns));
+      prev_new_attr.set_mtime(std::max(prev_new_attr.mtime(), time_ns));
+      prev_new_attr.set_version(prev_new_attr.version() + 1);
+
       txn->Delete(prev_new_inode_key);
       for (uint32_t i = 0; i < kDirAttrMutationNum; ++i) {
         txn->Delete(MetaCodec::EncodeDirInodeMutationKey(fs_id_, prev_new_dentry.ino(), i));
       }
+      txn->Delete(MetaCodec::EncodeDirStatKey(fs_id_, prev_new_dentry.ino()));
+      prev_new_outcome = OverwrittenOutcome::kPhysicallyDeleted;
 
     } else {
       // update exist new inode nlink
@@ -2793,6 +2803,9 @@ Status RenameOperation::Run(TxnUPtr& txn) {
         // save delete file info
         txn->Put(MetaCodec::EncodeDelFileKey(fs_id_, prev_new_attr.ino()),
                  MetaCodec::EncodeDelFileValue(prev_new_attr));
+        prev_new_outcome = OverwrittenOutcome::kPhysicallyDeleted;
+      } else {
+        prev_new_outcome = OverwrittenOutcome::kSurvivedHardlink;
       }
     }
   }
@@ -2861,6 +2874,7 @@ Status RenameOperation::Run(TxnUPtr& txn) {
 
   result_.is_same_parent = is_same_parent;
   result_.is_exist_new_dentry = is_exist_new_dentry;
+  result_.prev_new_outcome = prev_new_outcome;
 
   return Status::OK();
 }

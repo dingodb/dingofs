@@ -60,6 +60,13 @@ static std::map<uint64_t, DirStatDelta> DrainDirStats(
   return out;
 }
 
+static int64_t GetFsUsedInodes(const FileSystemSPtr& fs) {
+  Trace trace;
+  QuotaEntry quota;
+  EXPECT_TRUE(fs->GetQuotaManager().GetFsQuota(trace, false, quota).ok());
+  return quota.used_inodes();
+}
+
 const std::string kFsAutoIncrementIdName = "dingofs-fs-id";
 const std::string kInoAutoIncrementIdName = "dingofs-inode-id";
 const std::string kSliceAutoIncrementIdName = "dingofs-slice-id";
@@ -1270,6 +1277,106 @@ TEST_F(FileSystemTest, RenameWithDiffDir) {
     ASSERT_EQ(new_name, dentry.Name());
     ASSERT_EQ(new_parent_ino, dentry.ParentIno());
   }
+}
+
+TEST_F(FileSystemTest, RenameOverwritesEmptyDirReleasesFsInode) {
+  auto fs = Fs();
+  Context ctx;
+
+  auto mkdir = [&](const std::string& name) -> EntryWithPaOut {
+    FileSystem::MkDirParam param;
+    param.parent = kRootIno;
+    param.name = name;
+    param.mode = 0755;
+    param.uid = 1;
+    param.gid = 1;
+    param.rdev = 0;
+    EntryWithPaOut out;
+    EXPECT_TRUE(fs->MkDir(ctx, param, out).ok());
+    return out;
+  };
+
+  const int64_t base = GetFsUsedInodes(fs);
+  auto src_out = mkdir("rename_ow_dir_src");
+  auto dst_out = mkdir("rename_ow_dir_dst");
+  const Ino src_ino = src_out.attr.ino();
+  const Ino dst_ino = dst_out.attr.ino();
+  ASSERT_GT(src_ino, 0u);
+  ASSERT_GT(dst_ino, 0u);
+  ASSERT_EQ(GetFsUsedInodes(fs), base + 2);
+
+  FileSystem::RenameParam rp;
+  rp.old_parent = kRootIno;
+  rp.old_name = "rename_ow_dir_src";
+  rp.new_parent = kRootIno;
+  rp.new_name = "rename_ow_dir_dst";
+  FileSystem::RenameResult result;
+  auto status = fs->Rename(ctx, rp, result);
+  ASSERT_TRUE(status.ok()) << status.error_str();
+
+  EXPECT_EQ(GetFsUsedInodes(fs), base + 1);
+  EXPECT_EQ(result.deleted_inode.ino(), dst_ino);
+  EXPECT_EQ(result.deleted_inode.nlink(), 0u);
+  EXPECT_TRUE(fs->GetInodeCache().Get(dst_ino) == nullptr);
+
+  Trace trace;
+  GetDirStatOperation stat_op(trace, src_out.attr.fs_id(), dst_ino);
+  ASSERT_TRUE(operation_processor->RunAlone(&stat_op).ok());
+  EXPECT_FALSE(stat_op.GetResult().found);
+
+  EntryOut lookup;
+  ASSERT_TRUE(fs->Lookup(ctx, kRootIno, "rename_ow_dir_dst", lookup).ok());
+  EXPECT_EQ(lookup.attr.ino(), src_ino);
+
+  EntryWithPaOut rm_out;
+  ASSERT_TRUE(fs->RmDir(ctx, kRootIno, "rename_ow_dir_dst", rm_out).ok());
+  EXPECT_EQ(GetFsUsedInodes(fs), base);
+}
+
+TEST_F(FileSystemTest, RenameOverwritesHardlinkTargetKeepsFsUsage) {
+  auto fs = Fs();
+  Context ctx;
+
+  auto mknod = [&](const std::string& name) -> EntryWithPaOut {
+    FileSystem::MkNodParam param;
+    param.parent = kRootIno;
+    param.name = name;
+    param.mode = 0644;
+    param.uid = 1;
+    param.gid = 1;
+    param.rdev = 0;
+    EntryWithPaOut out;
+    EXPECT_TRUE(fs->MkNod(ctx, param, out).ok());
+    return out;
+  };
+
+  const int64_t base = GetFsUsedInodes(fs);
+  auto src_out = mknod("rename_ow_hl_src");
+  auto dst_out = mknod("rename_ow_hl_dst");
+  const Ino dst_ino = dst_out.attr.ino();
+  ASSERT_GT(dst_ino, 0u);
+  EntryWithPaOut link_out;
+  ASSERT_TRUE(
+      fs->Link(ctx, dst_ino, kRootIno, "rename_ow_hl_link", link_out).ok());
+  ASSERT_EQ(GetFsUsedInodes(fs), base + 2);
+
+  FileSystem::RenameParam rp;
+  rp.old_parent = kRootIno;
+  rp.old_name = "rename_ow_hl_src";
+  rp.new_parent = kRootIno;
+  rp.new_name = "rename_ow_hl_dst";
+  FileSystem::RenameResult result;
+  ASSERT_TRUE(fs->Rename(ctx, rp, result).ok());
+  EXPECT_EQ(GetFsUsedInodes(fs), base + 2);
+  EXPECT_EQ(result.deleted_inode.ino(), dst_ino);
+  EXPECT_EQ(result.deleted_inode.nlink(), 1u);
+
+  EntryWithPaOut unlink_out;
+  ASSERT_TRUE(fs->UnLink(ctx, kRootIno, "rename_ow_hl_link", unlink_out).ok());
+  EXPECT_EQ(GetFsUsedInodes(fs), base + 1);
+
+  ASSERT_TRUE(fs->UnLink(ctx, kRootIno, "rename_ow_hl_dst", unlink_out).ok());
+  EXPECT_EQ(GetFsUsedInodes(fs), base);
 }
 
 TEST_F(FileSystemSetTest, CreateFs_PropagatesEnableUidGidMapTrue) {

@@ -1174,6 +1174,52 @@ TEST_F(TrashFileSystemTest, RenameDirOutOfTrashSucceeds) {
   EXPECT_EQ(lookup.attr.ino(), dir_ino);
 }
 
+TEST_F(TrashFileSystemTest, RenameOverwriteDirToTrashKeepsFsUsage) {
+  auto fs = Fs();
+  Context ctx;
+
+  auto fs_used_inodes = [&]() -> int64_t {
+    Trace trace;
+    QuotaEntry quota;
+    EXPECT_TRUE(fs->GetQuotaManager().GetFsQuota(trace, false, quota).ok());
+    return quota.used_inodes();
+  };
+  auto mkdir = [&](const std::string& name) -> EntryWithPaOut {
+    FileSystem::MkDirParam param;
+    param.parent = kRootIno;
+    param.name = name;
+    param.mode = 0755;
+    param.uid = 1;
+    param.gid = 1;
+    param.rdev = 0;
+    EntryWithPaOut out;
+    EXPECT_TRUE(fs->MkDir(ctx, param, out).ok());
+    return out;
+  };
+
+  const int64_t base = fs_used_inodes();
+  auto src_out = mkdir("trash_ow_dir_src");
+  auto dst_out = mkdir("trash_ow_dir_dst");
+  const Ino dst_ino = dst_out.attr.ino();
+  ASSERT_GT(dst_ino, 0u);
+  ASSERT_EQ(fs_used_inodes(), base + 2);
+
+  FileSystem::RenameParam rp;
+  rp.old_parent = kRootIno;
+  rp.old_name = "trash_ow_dir_src";
+  rp.new_parent = kRootIno;
+  rp.new_name = "trash_ow_dir_dst";
+  FileSystem::RenameResult result;
+  auto status = fs->Rename(ctx, rp, result);
+  ASSERT_TRUE(status.ok()) << status.error_str();
+
+  // Overwritten target moved into trash: keep FS usage until GC reclaims it.
+  EXPECT_EQ(fs_used_inodes(), base + 2);
+  EXPECT_EQ(result.deleted_inode.ino(), dst_ino);
+  EXPECT_GT(result.deleted_inode.nlink(), 0u);
+  EXPECT_GT(FindTrashBucketParent(result.deleted_inode), 0u);
+}
+
 // rm -rf produces "flat-grafted" entries: leaves named `<origP>-<ino>-<name>`
 // where origP itself is also a bucket-top entry. Mv-out of such an entry used
 // to hang because RenameOperation prefetched sub_trash_key alongside
