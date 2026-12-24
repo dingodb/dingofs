@@ -91,6 +91,33 @@ TEST(ChunkSetTest, FlushGuardDefersWriteLengthUpdates) {
   EXPECT_EQ(chunk_set->GetLastWriteLength(), 4096);
 }
 
+TEST(ChunkSetTest, FlushCheckpointSurvivesResetAndHotUpgrade) {
+  constexpr Ino kIno = 100;
+  constexpr uint32_t kChunkSize = 1 << 20;
+
+  auto chunk_set = ChunkSet::New(kIno, kChunkSize);
+  chunk_set->InitFlushCheckpoint(4096);
+  chunk_set->SetLastWriteLength(4096, 4096);
+  // a later open must not move the target of writes already in progress
+  chunk_set->InitFlushCheckpoint(8192);
+  EXPECT_EQ(chunk_set->GetFlushCheckpoint(), 4096u);
+
+  Json::Value dump;
+  ASSERT_TRUE(chunk_set->Dump(dump));
+  auto loaded = ChunkSet::New(kIno, kChunkSize);
+  ASSERT_TRUE(loaded->Load(dump));
+  EXPECT_EQ(loaded->GetFlushCheckpoint(), 4096u);
+
+  // A dump from an older client has no checkpoint: never roll back on a guess.
+  dump.removeMember("flush_checkpoint_length");
+  auto loaded_old = ChunkSet::New(kIno, kChunkSize);
+  ASSERT_TRUE(loaded_old->Load(dump));
+  EXPECT_GE(loaded_old->GetFlushCheckpoint(), loaded_old->GetLastWriteLength());
+
+  chunk_set->Reset();
+  EXPECT_EQ(chunk_set->GetFlushCheckpoint(), 4096u);
+}
+
 }  // namespace test
 }  // namespace meta
 }  // namespace vfs

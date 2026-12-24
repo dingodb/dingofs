@@ -851,8 +851,10 @@ TEST_F(VFSImplTest, Fsync_MetaFlushFailureReturnedAfterDataFlushSuccess) {
       .WillOnce(Return(Status::OK()));
   EXPECT_CALL(*mock_meta_system_, Flush(_, kFsyncIno, fh))
       .WillOnce(Return(Status::Internal("metadata flush failed")));
+  // once for the failed Fsync, once more when Release sees the broken writer
   EXPECT_CALL(*mock_meta_system_, RollbackFile(_, kFsyncIno, fh))
-      .WillOnce(Return(Status::OK()));
+      .Times(2)
+      .WillRepeatedly(Return(Status::OK()));
 
   Status s = vfs_->Fsync(ctx_, kFsyncIno, /*datasync=*/0, fh);
   EXPECT_FALSE(s.ok());
@@ -860,7 +862,7 @@ TEST_F(VFSImplTest, Fsync_MetaFlushFailureReturnedAfterDataFlushSuccess) {
 
   EXPECT_CALL(*mock_meta_system_, Close(_, kFsyncIno, fh))
       .WillOnce(Return(Status::OK()));
-  EXPECT_TRUE(vfs_->Release(ctx_, kFsyncIno, fh).ok());
+  EXPECT_FALSE(vfs_->Release(ctx_, kFsyncIno, fh).ok());
 }
 
 TEST_F(VFSImplTest, Flush_MetaFlushFailureTriggersRollbackAndKeepsError) {
@@ -885,15 +887,24 @@ TEST_F(VFSImplTest, Flush_MetaFlushFailureTriggersRollbackAndKeepsError) {
   EXPECT_CALL(*mock_meta_system_, Flush(_, kFlushIno, fh))
       .WillOnce(Return(Status::NoSpace("quota exceeded")));
   EXPECT_CALL(*mock_meta_system_, RollbackFile(_, kFlushIno, fh))
-      .WillOnce(Return(Status::Internal("rollback failed")));
+      .Times(3)
+      .WillRepeatedly(Return(Status::Internal("rollback failed")));
 
   Status s = vfs_->Flush(ctx_, kFlushIno, fh);
   EXPECT_TRUE(s.IsNoSpace()) << s.ToString();
   EXPECT_NE(s.ToString().find("quota exceeded"), std::string::npos);
 
+  // The round was abandoned, so the fh stays broken (ADR-0003): a retry must
+  // not report success (meta Flush above is WillOnce) and writes are refused.
+  EXPECT_TRUE(vfs_->Fsync(ctx_, kFlushIno, /*datasync=*/0, fh).IsNoSpace());
+  EXPECT_TRUE(vfs_->Write(ctx_, kFlushIno, data, sizeof(data), 0, fh, &written)
+                  .IsNoSpace());
+  // Reads flush the writer first and must not inherit the metadata error.
+  EXPECT_TRUE(handle_manager_->FlushByIno(kFlushIno).ok());
+
   EXPECT_CALL(*mock_meta_system_, Close(_, kFlushIno, fh))
       .WillOnce(Return(Status::OK()));
-  EXPECT_TRUE(vfs_->Release(ctx_, kFlushIno, fh).ok());
+  EXPECT_TRUE(vfs_->Release(ctx_, kFlushIno, fh).IsNoSpace());
 }
 
 // --- 10. Unlink internal file returns EPERM ---

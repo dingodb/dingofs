@@ -256,7 +256,8 @@ class MDSMetaSystem : public vfs::MetaSystem {
                      bool& is_amend, const std::string& caller);
   bool CorrectAttrLength(Attr& attr, const std::string& caller);
 
-  void ResetFileChunkSet(Ino ino, const std::string& reason);
+  // length: durable file length, becomes the new flush checkpoint
+  void ResetFileChunkSet(Ino ino, uint64_t length, const std::string& reason);
   // invalidate file session's read cache, called when mtime changed
   void InvalidateFileSessionReadCache(Ino ino);
 

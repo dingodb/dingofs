@@ -317,10 +317,10 @@ class ChunkSet {
   uint64_t GetLastWriteSliceLength() const;
   void SetLastWriteLength(uint64_t offset, uint64_t size);
 
-  // flush checkpoint (ADR-0003): file length at open, advanced on each
-  // successful data+length flush; rollback target on data-flush failure.
-  // InitFlushCheckpoint only takes effect once per ChunkSet lifetime so a
-  // later open (e.g. a reader) cannot move the writer's rollback target.
+  // flush checkpoint (ADR-0003): file length at open, advanced whenever a
+  // longer length is known durable; rollback target on flush failure.
+  // InitFlushCheckpoint only takes effect while there are no writes to roll
+  // back, so a later open (e.g. a reader) cannot move the writer's target.
   void InitFlushCheckpoint(uint64_t length);
   void SetFlushCheckpoint(uint64_t length);
   uint64_t GetFlushCheckpoint() const;
@@ -390,9 +390,10 @@ class ChunkSet {
   // record write file length by write operation
   uint64_t last_write_length_{0};
   uint64_t last_write_time_ns_{0};
-  // ADR-0003 flush checkpoint, protected by lock_
-  bool flush_checkpoint_inited_{false};
-  uint64_t flush_checkpoint_length_{0};
+  // ADR-0003 flush checkpoint, protected by lock_. Unknown never rolls back:
+  // guessing low would drop durable data.
+  static constexpr uint64_t kUnknownCheckpoint = UINT64_MAX;
+  uint64_t flush_checkpoint_length_{kUnknownCheckpoint};
 
   // chunk index -> chunk
   absl::flat_hash_map<uint32_t, ChunkSPtr> chunk_map_;

@@ -762,17 +762,33 @@ Status VFSImpl::Flush(ContextSPtr ctx, Ino ino, uint64_t fh) {
 
   if ((handle->flags & O_ACCMODE) == O_RDONLY) return Status::OK();
 
-  // O_RDONLY fh has no writer — nothing to flush at the data layer.
-  if (handle->resources.writer != nullptr) {
-    s = handle->resources.writer->Flush();
-    if (!s.ok()) {
-      RollbackFile(ctx, ino, fh);
-      return s;
-    }
-  }
+  s = FlushData(ctx, ino, fh, handle->resources.writer);
+  if (!s.ok()) return s;
 
-  s = meta_system_->Flush(ctx, ino, fh);
+  return FlushMeta(ctx, ino, fh, handle->resources.writer);
+}
+
+Status VFSImpl::FlushData(ContextSPtr ctx, Ino ino, uint64_t fh,
+                          FileWriter* writer) {
+  // O_RDONLY fh has no writer — nothing to flush at the data layer.
+  if (writer == nullptr) return Status::OK();
+
+  Status s = writer->Flush();
+  // A metadata failure breaks the writer while its data stays clean. Check it
+  // here, not in FileWriter::Flush, which reads also go through.
+  if (s.ok()) s = writer->GetStatus();
+  if (!s.ok()) RollbackFile(ctx, ino, fh);
+
+  return s;
+}
+
+Status VFSImpl::FlushMeta(ContextSPtr ctx, Ino ino, uint64_t fh,
+                          FileWriter* writer) {
+  Status s = meta_system_->Flush(ctx, ino, fh);
   if (!s.ok()) {
+    // Break the writer first: rollback drops this round's slices, so a later
+    // flush on the same writer must not report success.
+    if (writer != nullptr) writer->SetStatusIfBroken(s);
     RollbackFile(ctx, ino, fh);
   }
 
@@ -831,11 +847,7 @@ Status VFSImpl::Release(ContextSPtr ctx, Ino ino, uint64_t fh) {
   // the last writer holder below may call FileWriter::Close(), but Close only
   // validates the final-flush invariant and cleans up resources; it must not
   // perform persistence I/O after this explicit Flush.
-  Status flush_status;
-  if (handle->resources.writer != nullptr) {
-    flush_status = handle->resources.writer->Flush();
-    if (!flush_status.ok()) RollbackFile(ctx, ino, fh);
-  }
+  Status flush_status = FlushData(ctx, ino, fh, handle->resources.writer);
 
   Status close_status =
       !resources_detached ? meta_system_->Close(ctx, ino, fh) : Status::OK();
@@ -855,20 +867,11 @@ Status VFSImpl::Fsync(ContextSPtr ctx, Ino ino, int datasync, uint64_t fh) {
   auto handle = handle_manager_->FindHandlerGuard(fh);
   VFS_CHECK_HANDLE(handle.get(), ino, fh);
 
-  if (handle->resources.writer != nullptr) {
-    Status s = handle->resources.writer->Flush();
-    if (!s.ok()) {
-      RollbackFile(ctx, ino, fh);
-      return s;
-    }
-  }
+  Status s = FlushData(ctx, ino, fh, handle->resources.writer);
+  if (!s.ok()) return s;
 
   if (datasync == 0) {
-    Status s = meta_system_->Flush(ctx, ino, fh);
-    if (!s.ok()) {
-      RollbackFile(ctx, ino, fh);
-    }
-    return s;
+    return FlushMeta(ctx, ino, fh, handle->resources.writer);
   }
 
   return Status::OK();

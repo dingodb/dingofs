@@ -105,6 +105,11 @@ class VFSImpl : public VFS {
   // best-effort length rollback on flush failure (ADR-0003)
   void RollbackFile(ContextSPtr ctx, Ino ino, uint64_t fh);
 
+  // User-visible flush halves: both roll back on failure and leave the writer
+  // sticky-broken. writer may be null (read-only fh).
+  Status FlushData(ContextSPtr ctx, Ino ino, uint64_t fh, FileWriter* writer);
+  Status FlushMeta(ContextSPtr ctx, Ino ino, uint64_t fh, FileWriter* writer);
+
   Status Release(ContextSPtr ctx, Ino ino, uint64_t fh) override;
 
   Status Fsync(ContextSPtr ctx, Ino ino, int datasync, uint64_t fh) override;

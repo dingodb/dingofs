@@ -14,9 +14,11 @@
  * limitations under the License.
  */
 
+#include <brpc/server.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <future>
 #include <memory>
@@ -36,6 +38,20 @@ namespace meta {
 
 class MDSMetaSystemTestPeer {
  public:
+  static bool InitMdsClient(MDSMetaSystem& metasystem) {
+    return metasystem.mds_client_.Init();
+  }
+
+  // What Open() leaves behind for a cached inode.
+  static void OpenSession(MDSMetaSystem& metasystem, Ino ino, uint64_t fh,
+                          const mds::AttrEntry& attr) {
+    auto file_session = metasystem.file_session_map_.Put(
+        ino, fh, "rollback-test-session", O_WRONLY);
+    auto inode = metasystem.PutInodeToCache(attr);
+    file_session->SetInode(inode);
+    file_session->GetChunkSet()->InitFlushCheckpoint(inode->Length());
+  }
+
   static CommitTaskSPtr PrepareRunningCommit(MDSMetaSystem& metasystem, Ino ino,
                                              uint64_t fh) {
     auto file_session = metasystem.file_session_map_.Put(
@@ -212,6 +228,224 @@ TEST(MDSMetaSystemFlushTest, ConcurrentWriteDoesNotExtendActiveFlush) {
   if (write_was_blocked) {
     EXPECT_TRUE(chunk_set->HasStage());
   }
+}
+
+// Single-file MDS with the quota pre-check and the conditional rollback of the
+// real one.
+class FakeMds : public pb::mds::MDSService {
+ public:
+  static constexpr Ino kIno = 100;
+  static constexpr uint32_t kChunkSize = 1 << 20;
+
+  FakeMds(uint64_t length, uint64_t max_bytes)
+      : length_(length), max_bytes_(max_bytes) {}
+
+  void SetPort(int port) { port_ = port; }
+  uint64_t Length() const { return length_; }
+
+  void FillInode(pb::mds::Inode* inode) const {
+    inode->set_ino(kIno);
+    inode->set_type(pb::mds::FileType::FILE);
+    inode->set_nlink(1);
+    inode->set_length(length_);
+    inode->set_version(version_);
+  }
+
+  void GetMDSList(google::protobuf::RpcController*,
+                  const pb::mds::GetMDSListRequest*,
+                  pb::mds::GetMDSListResponse* response,
+                  google::protobuf::Closure* done) override {
+    brpc::ClosureGuard done_guard(done);
+    auto* mds = response->add_mdses();
+    mds->set_id(1);
+    mds->mutable_location()->set_host("127.0.0.1");
+    mds->mutable_location()->set_port(port_);
+    mds->set_state(pb::mds::MDS::NORMAL);
+    mds->set_is_online(true);
+  }
+
+  void GetAttr(google::protobuf::RpcController*, const pb::mds::GetAttrRequest*,
+               pb::mds::GetAttrResponse* response,
+               google::protobuf::Closure* done) override {
+    brpc::ClosureGuard done_guard(done);
+    FillInode(response->mutable_inode());
+  }
+
+  void WriteSlice(google::protobuf::RpcController*,
+                  const pb::mds::WriteSliceRequest* request,
+                  pb::mds::WriteSliceResponse* response,
+                  google::protobuf::Closure* done) override {
+    brpc::ClosureGuard done_guard(done);
+    uint64_t length = length_;
+    for (const auto& delta : request->delta_slices()) {
+      for (const auto& slice : delta.slices()) {
+        length = std::max<uint64_t>(length, (delta.chunk_index() * kChunkSize) +
+                                                slice.pos() + slice.len());
+      }
+    }
+    if (length > max_bytes_) {
+      response->mutable_error()->set_errcode(pb::error::EQUOTA_EXCEED);
+      return;
+    }
+
+    length_ = length;
+    ++version_;
+    FillInode(response->mutable_inode());
+    for (const auto& delta : request->delta_slices()) {
+      auto* chunk = response->add_chunks();
+      chunk->set_index(delta.chunk_index());
+      chunk->set_version(version_);
+      chunk->set_just_descriptor(true);
+    }
+  }
+
+  void RollbackFile(google::protobuf::RpcController*,
+                    const pb::mds::RollbackFileRequest* request,
+                    pb::mds::RollbackFileResponse* response,
+                    google::protobuf::Closure* done) override {
+    brpc::ClosureGuard done_guard(done);
+    if (length_ > request->rollback_to_length() &&
+        length_ <= request->last_write_length()) {
+      length_ = request->rollback_to_length();
+      ++version_;
+      response->set_shrink_file(true);
+    }
+    FillInode(response->mutable_inode());
+  }
+
+ private:
+  uint64_t length_;
+  uint64_t version_{1};
+  const uint64_t max_bytes_;
+  int port_{0};
+};
+
+class MDSMetaSystemRollbackTest : public ::testing::Test {
+ protected:
+  static constexpr Ino kIno = FakeMds::kIno;
+  static constexpr uint64_t kFh = 200;
+
+  void Start(uint64_t length, uint64_t max_bytes) {
+    fake_mds = std::make_unique<FakeMds>(length, max_bytes);
+    ASSERT_EQ(
+        server.AddService(fake_mds.get(), brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    ASSERT_EQ(server.Start("127.0.0.1:0", nullptr), 0);
+    fake_mds->SetPort(server.listen_address().port);
+
+    auto fs_info = NewFsInfo();
+    auto* policy = fs_info.mutable_partition_policy();
+    policy->set_type(pb::mds::MONOLITHIC_PARTITION);
+    policy->mutable_mono()->set_mds_id(1);
+    metasystem = std::make_unique<MDSMetaSystem>(fs_info, ClientId(),
+                                                 RPC(server.listen_address()),
+                                                 trace_manager, compactor);
+    ASSERT_TRUE(MDSMetaSystemTestPeer::InitMdsClient(*metasystem));
+
+    mds::AttrEntry attr;
+    fake_mds->FillInode(&attr);
+    MDSMetaSystemTestPeer::OpenSession(*metasystem, kIno, kFh, attr);
+  }
+
+  void TearDown() override {
+    metasystem.reset();
+    server.Stop(0);
+    server.Join();
+  }
+
+  static ContextSPtr NewContext() {
+    return std::make_shared<Context>("rollback_test");
+  }
+
+  void Write(uint64_t offset, int32_t size) {
+    ASSERT_TRUE(
+        metasystem->Write(NewContext(), kIno, nullptr, offset, size, kFh).ok());
+    ASSERT_TRUE(metasystem
+                    ->WriteSlice(NewContext(), kIno, 0, kFh,
+                                 {Slice{.id = next_slice_id++,
+                                        .size = size,
+                                        .off = 0,
+                                        .len = size,
+                                        .pos = static_cast<int32_t>(offset)}})
+                    .ok());
+  }
+
+  Status Flush() { return metasystem->Flush(NewContext(), kIno, kFh); }
+  Status Rollback() {
+    return metasystem->RollbackFile(NewContext(), kIno, kFh);
+  }
+
+  uint64_t VisibleLength() {
+    Attr attr;
+    EXPECT_TRUE(metasystem->GetAttr(NewContext(), kIno, &attr).ok());
+    return attr.length;
+  }
+
+  TraceManager trace_manager;
+  ::dingofs::client::vfs::test::MockCompactor compactor;
+  brpc::Server server;
+  std::unique_ptr<FakeMds> fake_mds;
+  std::unique_ptr<MDSMetaSystem> metasystem;
+  uint64_t next_slice_id{1};
+};
+
+// The rejected slice never reached the MDS, so there is nothing to shrink, but
+// the local write memo must not keep advertising the rejected length.
+TEST_F(MDSMetaSystemRollbackTest, RejectedAppendRestoresVisibleLength) {
+  Start(/*length=*/4096, /*max_bytes=*/8192);
+
+  Write(4096, 4097);
+  ASSERT_FALSE(Flush().ok());
+  EXPECT_EQ(VisibleLength(), 8193u);
+  ASSERT_TRUE(Rollback().ok());
+
+  EXPECT_EQ(fake_mds->Length(), 4096u);
+  EXPECT_EQ(VisibleLength(), 4096u);
+}
+
+// WriteSlice alone makes the length durable, so Flush skips FlushFile. The
+// checkpoint must still advance or a later rollback drops flushed data.
+TEST_F(MDSMetaSystemRollbackTest, RejectedAppendKeepsFlushedData) {
+  Start(/*length=*/0, /*max_bytes=*/8192);
+
+  Write(0, 8192);
+  ASSERT_TRUE(Flush().ok());
+  ASSERT_EQ(fake_mds->Length(), 8192u);
+
+  // The second round also covers the checkpoint surviving a rollback reset.
+  for (int round = 0; round < 2; ++round) {
+    Write(8192, 4096);
+    ASSERT_FALSE(Flush().ok());
+    ASSERT_TRUE(Rollback().ok());
+    EXPECT_EQ(fake_mds->Length(), 8192u) << "round " << round;
+    EXPECT_EQ(VisibleLength(), 8192u) << "round " << round;
+  }
+}
+
+// Part of the round was committed before the rejection: shrink back to the
+// last flush, not to the length at open.
+TEST_F(MDSMetaSystemRollbackTest, PartialCommitShrinksToLastFlush) {
+  Start(/*length=*/0, /*max_bytes=*/8192);
+
+  Write(0, 4096);
+  ASSERT_TRUE(Flush().ok());
+
+  Write(4096, 4096);
+  auto chunk_set = MDSMetaSystemTestPeer::GetChunkSet(*metasystem, kIno);
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (chunk_set->HasUncommitedSlice() &&
+         std::chrono::steady_clock::now() < deadline) {
+    chunk_set->TryCommitSlice(true);
+    ASSERT_TRUE(metasystem->WriteSlice(NewContext(), kIno, 0, kFh, {}).ok());
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_EQ(fake_mds->Length(), 8192u);
+
+  Write(8192, 4096);
+  ASSERT_FALSE(Flush().ok());
+  ASSERT_TRUE(Rollback().ok());
+
+  EXPECT_EQ(fake_mds->Length(), 4096u);
+  EXPECT_EQ(VisibleLength(), 4096u);
 }
 
 }  // namespace test
