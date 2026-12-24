@@ -118,3 +118,6 @@ CONTEXT.md
 
 # Local dev config (contains secrets)
 scripts/dev-mds/env.local
+
+# gtest/glog output when unit tests run from the repo root
+/log/

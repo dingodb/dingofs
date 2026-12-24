@@ -7,7 +7,6 @@ if [[ ! -d "$mydir" ]]; then mydir="$PWD"; fi
 
 
 DEFINE_string type 'all' 'test type'
-DEFINE_string mds_addr '' 'mds address'
 DEFINE_string mountpoint '' 'mount point'
 DEFINE_integer round 1 'test round count'
 DEFINE_string cases '' 'xfstests cases to run, comma or space separated (default: all in xfstests/supported)'
@@ -24,8 +23,8 @@ if [ -z "${FLAGS_type}" ]; then
     exit -1
 fi
 
-# xfstests brings up its own mounts, so it does not use --mountpoint
-if [ "${FLAGS_type}" != "xfstests" ] && [ -z "${FLAGS_mountpoint}" ]; then
+# xfstests brings up its own mounts and unit runs gtest binaries, neither uses --mountpoint
+if [ "${FLAGS_type}" != "xfstests" ] && [ "${FLAGS_type}" != "unit" ] && [ -z "${FLAGS_mountpoint}" ]; then
     echo "mountpoint is empty"
     exit -1
 fi
@@ -40,6 +39,27 @@ if [ "${FLAGS_clean_log}" -eq "${FLAGS_TRUE}" ]; then
     echo "### cleaning ${LOG_ROOT_DIR} ......"
     rm -rf "${LOG_ROOT_DIR:?}"
 fi
+
+# judge <tool> <exit-code> <log>
+function judge() {
+  if [ "$2" -eq 0 ]; then
+    echo "### [$1] result: PASS"
+  else
+    echo "### [$1] result: FAIL, log: $3"
+    FAILED=1
+  fi
+}
+
+function run_unit_test() {
+  local log_dir=$LOG_ROOT_DIR/unit_test_${SUFFIX} t name
+  mkdir -p "$log_dir"
+  for t in "$BASE_DIR"/build/bin/test/test_*; do
+    name=$(basename "$t")
+    [ "$name" = test_coverage_helper ] && continue  # coverage helper, not a suite
+    "$t" > "$log_dir/$name.log" 2>&1
+    judge "unit/$name" $? "$log_dir/$name.log"
+  done
+}
 
 function run_e2e_test() {
   echo "### [e2e] run test......"
@@ -67,8 +87,6 @@ function run_e2e_test() {
     echo "### [e2e] result: FAIL"
     FAILED=1
   fi
-
-  # uv run pytest quota --mount-point=$TEST_ROOT_DIR -m slow  --mds-addr=${FLAGS_mds_addr} --fs-id=10000 --root-ino=1
 
   echo "### [e2e] test done, log file: $E2E_LOG_DIR/e2e_test.log"
 }
@@ -142,6 +160,7 @@ function run_mdtest_test() {
 
   # run test command
   mpirun -np 4 mdtest -z 2 -b 4 -n 1000 -L -d ${MDTEST_TEST_DIR} > ${MDTEST_LOG_DIR}/mdtest.log 2>&1
+  judge mdtest $? ${MDTEST_LOG_DIR}/mdtest.log
 
   echo "### [mdtest] test done, log file: $MDTEST_LOG_DIR/mdtest.log"
 }
@@ -163,17 +182,19 @@ function run_fio_test() {
   cd ${FIO_TEST_DIR}
 
   # run test command
+  local fio_rc=0
   echo "#### running fio write test..."
-  fio --ioengine=libaio --iodepth=1 --direct=1 --rw=write --bs=128KB --size=512MB --numjobs=8 --group_reporting --name=test > ${FIO_LOG_DIR}/fio.log 2>&1
+  fio --ioengine=libaio --iodepth=1 --direct=1 --rw=write --bs=128KB --size=512MB --numjobs=8 --group_reporting --name=test > ${FIO_LOG_DIR}/fio.log 2>&1 || fio_rc=1
   echo "#### running fio read test..."
-  fio --ioengine=libaio --iodepth=1 --direct=1 --rw=read --bs=128KB --size=512MB --numjobs=8 --group_reporting --name=test >> ${FIO_LOG_DIR}/fio.log 2>&1
+  fio --ioengine=libaio --iodepth=1 --direct=1 --rw=read --bs=128KB --size=512MB --numjobs=8 --group_reporting --name=test >> ${FIO_LOG_DIR}/fio.log 2>&1 || fio_rc=1
   echo "#### running fio randread test..."
-  fio --ioengine=libaio --iodepth=1 --direct=1 --rw=randread --bs=128KB --size=512MB --numjobs=8 --group_reporting --name=test >> ${FIO_LOG_DIR}/fio.log 2>&1
+  fio --ioengine=libaio --iodepth=1 --direct=1 --rw=randread --bs=128KB --size=512MB --numjobs=8 --group_reporting --name=test >> ${FIO_LOG_DIR}/fio.log 2>&1 || fio_rc=1
   echo "#### running fio randwrite test..."
-  fio --ioengine=libaio --iodepth=1 --direct=1 --rw=randwrite --bs=128KB --size=512MB --numjobs=8 --group_reporting --name=test >> ${FIO_LOG_DIR}/fio.log 2>&1
+  fio --ioengine=libaio --iodepth=1 --direct=1 --rw=randwrite --bs=128KB --size=512MB --numjobs=8 --group_reporting --name=test >> ${FIO_LOG_DIR}/fio.log 2>&1 || fio_rc=1
   echo "#### running fio randrw test..."
-  fio --ioengine=libaio --iodepth=1 --direct=1 --rw=randrw --bs=128KB --size=512MB --numjobs=8 --group_reporting --name=test >> ${FIO_LOG_DIR}/fio.log 2>&1
+  fio --ioengine=libaio --iodepth=1 --direct=1 --rw=randrw --bs=128KB --size=512MB --numjobs=8 --group_reporting --name=test >> ${FIO_LOG_DIR}/fio.log 2>&1 || fio_rc=1
 
+  judge fio ${fio_rc} ${FIO_LOG_DIR}/fio.log
   echo "### [fio] test done, log file: $FIO_LOG_DIR/fio.log"
 }
 
@@ -193,6 +214,7 @@ function run_fsstress_test() {
 
   # run test command
   /opt/ltp/testcases/bin/fsstress -d ${FSSTRESS_TEST_DIR} -n 10000 -p 8 -v > ${FSSTRESS_LOG_DIR}/fsstress.log 2>&1
+  judge fsstress $? ${FSSTRESS_LOG_DIR}/fsstress.log
 
   echo "### [fsstress] test done, log file: $FSSTRESS_LOG_DIR/fsstress.log"
 }
@@ -363,6 +385,11 @@ for ((i = 1; i <= ${FLAGS_round}; i++)); do
     run_vdbench_test
   elif [ "$FLAGS_type" == "xfstests" ]; then
     run_xfstests_test
+  elif [ "$FLAGS_type" == "unit" ]; then
+    run_unit_test
+  else
+    echo "unknown --type=${FLAGS_type}, want all|unit|e2e|pjdtest|fsx|mdtest|fio|fsstress|vdbench|xfstests" >&2
+    exit 1
   fi
 
   sleep 10

@@ -2291,6 +2291,22 @@ Status FileSystem::Rename(Context& ctx, const RenameParam& param, RenameResult& 
 
   UpsertInodeCache(old_attr, reason);
 
+  auto handle_overwritten_cache = [&]() {
+    if (prev_new_dentry.type() == pb::mds::FileType::DIRECTORY) {
+      parent_memo_.Forget(prev_new_dentry.ino());
+      if (IsMonoPartition()) {
+        partition_cache_.Delete(prev_new_dentry.ino());
+      } else {
+        NotifyBuddyCleanPartitionCache(prev_new_dentry.ino(), reason);
+      }
+    }
+    if (result.is_prev_new_deleted) {
+      DeleteInodeFromCache(prev_new_attr.ino());
+    } else {
+      UpsertInodeCache(prev_new_attr, reason);
+    }
+  };
+
   if (IsMonoPartition()) {
     // old parent dentry/inode
     AttrVersion old_parent_attr_version(old_parent_attr_with_mutation.BaseVersion());
@@ -2305,18 +2321,7 @@ Status FileSystem::Rename(Context& ctx, const RenameParam& param, RenameResult& 
     AddDentryToPartition(new_parent, new_dentry, new_parent_attr_version);
 
     // delete exist new partition
-    if (is_exist_new_dentry) {
-      if (prev_new_dentry.type() == pb::mds::FileType::DIRECTORY) {
-        partition_cache_.Delete(prev_new_dentry.ino());
-      } else {
-        if (prev_new_attr.nlink() <= 0) {
-          DeleteInodeFromCache(prev_new_attr.ino());
-
-        } else {
-          UpsertInodeCache(prev_new_attr, reason);
-        }
-      }
-    }
+    if (is_exist_new_dentry) handle_overwritten_cache();
 
   } else {
     // refresh new parent inode and dentry cache
@@ -2337,18 +2342,7 @@ Status FileSystem::Rename(Context& ctx, const RenameParam& param, RenameResult& 
     if (!is_same_parent && new_parent != kTrashInodeId) NotifyBuddyRefreshInode(new_parent_attr, reason);
 
     // delete exist new partition
-    if (is_exist_new_dentry) {
-      if (prev_new_dentry.type() == pb::mds::FileType::DIRECTORY) {
-        NotifyBuddyCleanPartitionCache(prev_new_dentry.ino(), reason);
-      } else {
-        if (prev_new_attr.nlink() <= 0) {
-          DeleteInodeFromCache(prev_new_attr.ino());
-
-        } else {
-          UpsertInodeCache(prev_new_attr, reason);
-        }
-      }
-    }
+    if (is_exist_new_dentry) handle_overwritten_cache();
   }
 
   const bool overwrite_to_trash = is_exist_new_dentry && trash.Enabled();
@@ -2358,14 +2352,18 @@ Status FileSystem::Rename(Context& ctx, const RenameParam& param, RenameResult& 
   if (overwrite_to_trash) RecordTrashMoveOutcome(trash.bucket_ino);
 
   // update fs quota.
-  // Only release FS-level usage when the overwritten target has truly disappeared.
-  // Trash overwrite keeps nlink unchanged (only parents is rewritten to the sub-trash
-  // inode), so trash entries are accounted for when CleanTrashTask reclaims them.
-  // Hardlinked survivors (nlink > 0) are still reachable and must not be released here.
-  if (is_exist_new_dentry && IsDeleted(prev_new_attr)) {
+  // Only release FS-level usage when the overwritten target was physically
+  // deleted. Trash overwrite keeps nlink unchanged (only parents is rewritten
+  // to the sub-trash inode), so trash entries are accounted for when
+  // CleanTrashTask reclaims them. Hardlinked survivors are still reachable and
+  // must not be released here.
+  if (result.is_prev_new_deleted) {
     int64_t fs_delta_bytes =
         prev_new_attr.type() == pb::mds::FileType::FILE ? -static_cast<int64_t>(prev_new_attr.length()) : 0;
     quota_manager_.AsyncUpdateFsUsage(fs_delta_bytes, -1, reason);
+    if (prev_new_attr.type() == pb::mds::FileType::DIRECTORY) {
+      quota_manager_.AsyncDeleteDirQuota(prev_new_attr.ino());
+    }
   }
 
   // update dir quota. The cross-parent rebalance for the renamed entry is

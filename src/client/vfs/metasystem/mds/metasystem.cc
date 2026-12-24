@@ -697,7 +697,7 @@ Status MDSMetaSystem::DoOpen(ContextSPtr& ctx, Ino ino, int flags, uint64_t fh,
   // update chunk cache
   auto& chunk_set = file_session->GetChunkSet();
   if (flags & O_TRUNC) {
-    ResetFileChunkSet(ino, "open");
+    ResetFileChunkSet(ino, inode->Length(), "open");
   } else {
     chunk_set->InitFlushCheckpoint(inode->Length());
   }
@@ -893,7 +893,12 @@ Status MDSMetaSystem::RollbackFile(ContextSPtr ctx, Ino ino, uint64_t fh) {
 
   PutInodeToCache(attr_entry);
 
-  if (shrink_file) ResetFileChunkSet(ino, "rollback");
+  // Length at or below the checkpoint means this round never reached the MDS
+  // (e.g. quota rejected it): nothing to shrink, but the local write memo must
+  // still go. Beyond that another writer moved the length, leave it alone.
+  if (shrink_file || attr_entry.length() <= checkpoint) {
+    ResetFileChunkSet(ino, attr_entry.length(), "rollback");
+  }
 
   return Status::OK();
 }
@@ -1455,7 +1460,7 @@ Status MDSMetaSystem::SetAttr(ContextSPtr ctx, Ino ino, int set,
 
   // update file length, need update local chunk cache write length
   if (set & kSetAttrSize) {
-    ResetFileChunkSet(ino, "setattr");
+    ResetFileChunkSet(ino, inode->Length(), "setattr");
 
     auto file_session = file_session_map_.GetSession(ino);
     if (file_session != nullptr && !out.effected_chunks.empty()) {
@@ -1510,6 +1515,7 @@ Status MDSMetaSystem::Fallocate(ContextSPtr ctx, Ino ino, int mode,
     } else if (!out.effected_chunks.empty()) {
       file_session->GetChunkSet()->Put(out.effected_chunks, "fallocate");
     }
+    file_session->GetChunkSet()->SetFlushCheckpoint(out.attr_entry.length());
   }
 
   return status;
@@ -1705,6 +1711,8 @@ Status MDSMetaSystem::DoFlushFile(ContextSPtr ctx, InodeSPtr inode,
         "[meta.fs.{}] skip flush file, writeslice({}) write({}) "
         "filelength({}).",
         ino, last_write_slice_length, last_write_length, file_length);
+    // WriteSlice already made the length durable
+    if (last_write_length != 0) chunk_set->SetFlushCheckpoint(file_length);
     return Status::OK();
   }
 
@@ -1986,12 +1994,17 @@ bool MDSMetaSystem::CorrectAttrLength(Attr& attr, const std::string& caller) {
   return false;
 }
 
-void MDSMetaSystem::ResetFileChunkSet(Ino ino, const std::string& reason) {
+void MDSMetaSystem::ResetFileChunkSet(Ino ino, uint64_t length,
+                                      const std::string& reason) {
   LOG_DEBUG << fmt::format("[meta.fs.{}] reset file chunkset, reason({}).", ino,
                            reason);
 
   auto file_session = file_session_map_.GetSession(ino);
-  if (file_session != nullptr) file_session->GetChunkSet()->Reset();
+  if (file_session != nullptr) {
+    auto& chunk_set = file_session->GetChunkSet();
+    chunk_set->Reset();
+    chunk_set->SetFlushCheckpoint(length);
+  }
 
   chunk_memo_.Forget(ino);
   DeleteChunkFromReadCache(ino);
@@ -2078,12 +2091,13 @@ Status MDSMetaSystem::CopyFileRange(ContextSPtr ctx, Ino src_ino,
 
   PutInodeToCache(out.attr_entry);
 
-  if (!out.effected_chunks.empty()) {
-    auto file_session = file_session_map_.GetSession(dst_ino);
-    if (file_session != nullptr) {
-      auto& chunk_set = file_session->GetChunkSet();
+  auto file_session = file_session_map_.GetSession(dst_ino);
+  if (file_session != nullptr) {
+    auto& chunk_set = file_session->GetChunkSet();
+    if (!out.effected_chunks.empty()) {
       chunk_set->Put(out.effected_chunks, "copyfilerange");
     }
+    chunk_set->SetFlushCheckpoint(out.attr_entry.length());
   }
 
   chunk_memo_.Forget(dst_ino);

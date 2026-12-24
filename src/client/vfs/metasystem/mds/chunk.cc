@@ -361,14 +361,10 @@ void ChunkSet::SetLastWriteLength(uint64_t offset, uint64_t size) {
 
 void ChunkSet::InitFlushCheckpoint(uint64_t length) {
   utils::WriteLockGuard lk(lock_);
-  if (!flush_checkpoint_inited_) {
-    flush_checkpoint_inited_ = true;
-    flush_checkpoint_length_ = length;
-  }
+  if (last_write_length_ == 0) flush_checkpoint_length_ = length;
 }
 void ChunkSet::SetFlushCheckpoint(uint64_t length) {
   utils::WriteLockGuard lk(lock_);
-  flush_checkpoint_inited_ = true;
   flush_checkpoint_length_ = length;
 }
 uint64_t ChunkSet::GetFlushCheckpoint() const {
@@ -665,8 +661,6 @@ void ChunkSet::Reset() {
   last_write_length_ = 0;
   last_write_time_ns_ = 0;
   last_write_slice_length_ = 0;
-  flush_checkpoint_inited_ = false;
-  flush_checkpoint_length_ = 0;
 
   ++epoch_;
 }
@@ -688,6 +682,7 @@ bool ChunkSet::Dump(Json::Value& value, bool is_summary) {
   value["epoch"] = epoch_;
   value["last_write_length"] = last_write_length_;
   value["last_write_time_ns"] = last_write_time_ns_;
+  value["flush_checkpoint_length"] = flush_checkpoint_length_;
 
   if (is_summary) {
     value["chunk_count"] = chunk_map_.size();
@@ -732,6 +727,10 @@ bool ChunkSet::Load(const Json::Value& value) {
   // load last_write_length and last_time_ns
   last_write_length_ = value["last_write_length"].asUInt64();
   last_write_time_ns_ = value["last_write_time_ns"].asUInt64();
+  // absent in dumps from older clients
+  if (!value["flush_checkpoint_length"].isNull()) {
+    flush_checkpoint_length_ = value["flush_checkpoint_length"].asUInt64();
+  }
 
   // load chunk_map
   const auto& chunk_map_value = value["chunks"];

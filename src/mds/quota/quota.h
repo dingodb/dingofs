@@ -56,6 +56,7 @@ class Quota {
     std::string uuid;
     uint64_t version{10};
     uint64_t create_time_ns{11};
+    uint64_t config_version{0};
 
     InnerQuota& operator=(const InnerQuota& other) {
       max_bytes = other.max_bytes.load();
@@ -65,6 +66,7 @@ class Quota {
       uuid = other.uuid;
       version = other.version;
       create_time_ns = other.create_time_ns;
+      config_version = other.config_version;
 
       return *this;
     }

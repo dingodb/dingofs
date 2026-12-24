@@ -268,6 +268,17 @@ function do_start() {
     start_server ${ininstance_dist_dir}
   done
 
+  # daemonized: verify each instance is alive instead of trusting the launch
+  sleep 3
+  local failed=0
+  for ((i=1; i<=${FLAGS_server_num}; ++i)); do
+    if ! pgrep -f -U "$(id -u)" -- "--conf=.*/dist/${SERVER_NAME}-${i}/conf/${SERVER_NAME}\.conf" > /dev/null; then
+      echo "error: ${SERVER_NAME}-${i} not running, see $DIST_DIR/${SERVER_NAME}-${i}/log/out" >&2
+      failed=1
+    fi
+  done
+  [ ${failed} -eq 0 ] || return 1
+
   echo "start finish..."
 }
 
@@ -279,14 +290,14 @@ case "${1:-}" in
     do_deploy
     ;;
   start)
-    do_start
+    do_start || exit 1
     ;;
   restart)
     do_stop || exit 1
     sleep 1
     do_deploy || exit 1
     sleep 1
-    do_start
+    do_start || exit 1
     sleep 1
     echo "============ done ============"
     ;;

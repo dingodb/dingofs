@@ -1431,6 +1431,27 @@ TEST_F(FileSystemStateTest, ReadDirResumesStrictlyAfterLastName) {
   EXPECT_EQ("b", entries[1].name);
 }
 
+TEST_F(FileSystemStateTest, ReadDirPagesThroughPrefixChains) {
+  // multi-byte UTF-8 prefixes too
+  const std::vector<std::string> want{"c",  "cx",   "cxx",  "cxxx",
+                                      "目", "目录", "目录a"};
+  for (const auto& name : want) MkNod(kTestRootIno, name);
+
+  // limit 2 puts batch boundaries inside each prefix chain
+  Context ctx;
+  std::vector<std::string> got;
+  std::string last_name;
+  for (size_t round = 0; round <= want.size(); ++round) {
+    std::vector<EntryWithNameOut> entries;
+    ASSERT_TRUE(
+        fs_->ReadDir(ctx, kTestRootIno, last_name, 2, false, entries).ok());
+    if (entries.empty()) break;
+    for (const auto& entry : entries) got.push_back(entry.name);
+    last_name = entries.back().name;
+  }
+  EXPECT_EQ(want, got);
+}
+
 }  // namespace unit_test
 }  // namespace mds
 }  // namespace dingofs

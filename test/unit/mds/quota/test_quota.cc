@@ -13,13 +13,16 @@
 // limitations under the License.
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
 #include "common/const.h"
 #include "gtest/gtest.h"
+#include "mds/filesystem/filesystem.h"
 #include "mds/filesystem/parent_memo.h"
 #include "mds/quota/quota.h"
+#include "mds/storage/dummy_storage.h"
 
 namespace dingofs {
 namespace mds {
@@ -28,7 +31,8 @@ namespace {
 
 QuotaEntry MakeQuota(int64_t max_bytes, int64_t max_inodes,
                      int64_t used_bytes = 0, int64_t used_inodes = 0,
-                     uint64_t version = 1, const std::string& uuid = "quota") {
+                     uint64_t version = 1, const std::string& uuid = "quota",
+                     uint64_t config_version = 0) {
   QuotaEntry quota;
   quota.set_max_bytes(max_bytes);
   quota.set_max_inodes(max_inodes);
@@ -37,9 +41,147 @@ QuotaEntry MakeQuota(int64_t max_bytes, int64_t max_inodes,
   quota.set_uuid(uuid);
   quota.set_version(version);
   quota.set_create_time_ns(1);
+  quota.set_config_version(config_version);
   return quota;
 }
 
+TEST(QuotaTest, RefreshKeepsNewerConfigWhenUsageSnapshotIsStale) {
+  constexpr int64_t kGiB = int64_t{1} << 30;
+  quota::Quota quota(1, 10, MakeQuota(2 * kGiB, 100, kGiB, 2, 2, "same", 2));
+
+  // Usage flush prepared before the expansion: newer row version, older config.
+  auto stale_flush = MakeQuota(kGiB, 100, kGiB + 4096, 3, 3, "same", 1);
+  quota.Refresh(stale_flush, 0, "flush-fs-usage");
+
+  auto accumulated = quota.GetAccumulatedQuota();
+  EXPECT_EQ(accumulated.max_bytes(), 2 * kGiB);
+  EXPECT_EQ(accumulated.max_inodes(), 100);
+  EXPECT_EQ(accumulated.used_bytes(), kGiB + 4096);
+  EXPECT_EQ(accumulated.used_inodes(), 3);
+  EXPECT_EQ(accumulated.version(), 3u);
+  EXPECT_EQ(accumulated.config_version(), 2u);
+  EXPECT_TRUE(quota.Check(4096, 0));
+}
+
+TEST(QuotaTest, RefreshAcceptsStoreSnapshotWithEqualConfigVersion) {
+  constexpr int64_t kGiB = int64_t{1} << 30;
+  quota::Quota quota(1, 10, MakeQuota(kGiB, 100, kGiB, 2, 5, "same", 2));
+
+  auto store_snapshot = MakeQuota(2 * kGiB, 100, kGiB, 2, 5, "same", 2);
+  quota.Refresh(store_snapshot, 0, "load-fs-quota");
+
+  auto accumulated = quota.GetAccumulatedQuota();
+  EXPECT_EQ(accumulated.max_bytes(), 2 * kGiB);
+  EXPECT_EQ(accumulated.used_bytes(), kGiB);
+  EXPECT_TRUE(quota.Check(4096, 0));
+}
+
+TEST(QuotaTest, RefreshOlderSnapshotDoesNotDowngradeConfig) {
+  constexpr int64_t kGiB = int64_t{1} << 30;
+  quota::Quota quota(1, 10, MakeQuota(2 * kGiB, 100, kGiB, 2, 5, "same", 2));
+  quota.UpdateUsage(128, 0, "write");
+  auto usages = quota.GetUsage();
+  ASSERT_EQ(usages.size(), 1u);
+
+  auto older = MakeQuota(kGiB, 100, kGiB - 128, 2, 4, "same", 1);
+  quota.Refresh(older, usages.back().time_ns(), "stale");
+
+  EXPECT_TRUE(quota.GetUsage().empty());
+  auto accumulated = quota.GetAccumulatedQuota();
+  EXPECT_EQ(accumulated.max_bytes(), 2 * kGiB);
+  EXPECT_EQ(accumulated.used_bytes(), kGiB);
+  EXPECT_EQ(accumulated.config_version(), 2u);
+}
+
+TEST(QuotaSyncTest, TwoMdsConvergeAfterExpansion) {
+  constexpr int64_t kGiB = int64_t{1} << 30;
+
+  auto storage = DummyStorage::New();
+  ASSERT_TRUE(storage->Init(""));
+
+  FsInfoEntry fs_info_a;
+  fs_info_a.set_fs_id(1);
+  fs_info_a.set_fs_name("quota_sync_test_a");
+  FsInfoEntry fs_info_b;
+  fs_info_b.set_fs_id(1);
+  fs_info_b.set_fs_name("quota_sync_test_b");
+  auto fs_info_a_ptr = FsInfo::New(fs_info_a);
+  auto fs_info_b_ptr = FsInfo::New(fs_info_b);
+
+  ParentMemo parent_memo_a(1);
+  ParentMemo parent_memo_b(1);
+  auto processor_a = OperationProcessor::New(storage);
+  auto processor_b = OperationProcessor::New(storage);
+  ASSERT_TRUE(processor_a->Init());
+  ASSERT_TRUE(processor_b->Init());
+
+  quota::QuotaManager manager_a(fs_info_a_ptr, parent_memo_a, processor_a,
+                                nullptr, nullptr);
+  quota::QuotaManager manager_b(fs_info_b_ptr, parent_memo_b, processor_b,
+                                nullptr, nullptr);
+  ASSERT_TRUE(manager_a.Init());
+  ASSERT_TRUE(manager_b.Init());
+
+  Trace trace;
+  QuotaEntry initial;
+  initial.set_max_bytes(kGiB);
+  initial.set_max_inodes(100);
+  initial.set_used_inodes(1);
+  ASSERT_TRUE(manager_a.SetFsQuota(trace, initial).ok());
+  ASSERT_TRUE(manager_b.LoadQuota().ok());
+
+  // Writer extends to 1 GiB on MDS A; dest inode creation is pending on MDS B.
+  manager_a.UpdateFsUsage(kGiB, 1, "writer");
+  ASSERT_TRUE(manager_a.FlushUsage().ok());
+  manager_b.UpdateFsUsage(0, 1, "dest");
+  ASSERT_TRUE(manager_b.LoadQuota().ok());
+  EXPECT_FALSE(manager_b.CheckQuota(trace, kRootIno, 4096, 0));
+
+  QuotaEntry expanded;
+  expanded.set_max_bytes(2 * kGiB);
+  expanded.set_max_inodes(100);
+  ASSERT_TRUE(manager_a.SetFsQuota(trace, expanded).ok());
+
+  QuotaEntry store_quota;
+  ASSERT_TRUE(manager_a.GetFsQuota(trace, true, store_quota).ok());
+  EXPECT_EQ(store_quota.version(), 3u);
+  EXPECT_EQ(store_quota.config_version(), 2u);
+
+  // Repeating the limits is not a config change.
+  ASSERT_TRUE(manager_a.SetFsQuota(trace, expanded).ok());
+  ASSERT_TRUE(manager_a.GetFsQuota(trace, true, store_quota).ok());
+  EXPECT_EQ(store_quota.version(), 4u);
+  EXPECT_EQ(store_quota.config_version(), 2u);
+
+  // B flushes its pending inode delta after the expansion; the flush must keep
+  // the new config rather than reviving the pre-expansion max_bytes.
+  ASSERT_TRUE(manager_b.FlushUsage().ok());
+  EXPECT_TRUE(manager_b.CheckQuota(trace, kRootIno, 4096, 0));
+
+  manager_b.UpdateFsUsage(4096, 0, "dest-write");
+  ASSERT_TRUE(manager_b.FlushUsage().ok());
+  ASSERT_TRUE(manager_a.LoadQuota().ok());
+
+  for (auto* manager : {&manager_a, &manager_b}) {
+    QuotaEntry local_quota;
+    ASSERT_TRUE(manager->GetFsQuota(trace, false, local_quota).ok());
+    EXPECT_EQ(local_quota.max_bytes(), 2 * kGiB);
+    EXPECT_EQ(local_quota.max_inodes(), 100);
+    EXPECT_EQ(local_quota.used_bytes(), kGiB + 4096);
+    EXPECT_EQ(local_quota.used_inodes(), 3);
+    EXPECT_EQ(local_quota.config_version(), 2u);
+
+    QuotaEntry persisted;
+    ASSERT_TRUE(manager->GetFsQuota(trace, true, persisted).ok());
+    EXPECT_EQ(persisted.max_bytes(), 2 * kGiB);
+    EXPECT_EQ(persisted.used_bytes(), kGiB + 4096);
+    EXPECT_EQ(persisted.used_inodes(), 3);
+    EXPECT_EQ(persisted.config_version(), 2u);
+  }
+
+  processor_b->Stop();
+  processor_a->Stop();
+}
 }  // namespace
 
 TEST(QuotaTest, AccumulatedUsageParticipatesInLimitCheck) {

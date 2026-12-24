@@ -111,8 +111,12 @@ bool Quota::Check(int64_t byte_delta, int64_t inode_delta) {
 
   if ((quota_.max_bytes > 0 && used_bytes > quota_.max_bytes) ||
       (quota_.max_inodes > 0 && used_inodes > quota_.max_inodes)) {
-    LOG_DEBUG << fmt::format("[quota.{}.{}] check fail, bytes({}/{}/{}), inodes({}/{}/{}).", fs_id_, ino_, byte_delta,
-                             usage.bytes, quota_.max_bytes.load(), inode_delta, usage.inodes, quota_.max_inodes.load());
+    // every write is rejected once a quota is full, keep it from flooding
+    LOG_EVERY_SECOND(WARNING) << fmt::format(
+        "[quota.{}.{}] check fail, uuid({}) version({}) config_version({}) byte_delta({}) used_bytes({}) "
+        "max_bytes({}) inode_delta({}) used_inodes({}) max_inodes({}).",
+        fs_id_, ino_, quota_.uuid, quota_.version, quota_.config_version, byte_delta, usage.bytes,
+        quota_.max_bytes.load(), inode_delta, usage.inodes, quota_.max_inodes.load());
     return false;
   }
 
@@ -145,7 +149,7 @@ QuotaEntry Quota::GetAccumulatedQuota() {
 }
 
 void Quota::Refresh(const QuotaEntry& quota, uint64_t timepoint, const std::string& reason) {
-  bool is_change = false, is_change_uuid = false;
+  bool is_change = false, is_change_uuid = false, config_conflict = false;
   InnerQuota old_quota;
   InnerUsage compact_usage;
   {
@@ -156,8 +160,24 @@ void Quota::Refresh(const QuotaEntry& quota, uint64_t timepoint, const std::stri
     if (compact_usage.bytes != 0 || compact_usage.inodes != 0) is_change = true;
 
     if (quota_.uuid == quota.uuid()) {
+      // Config and usage are versioned independently: a usage flush bumps
+      // only the row version, so it must not downgrade newer local limits.
+      const bool is_newer_config = quota_.config_version < quota.config_version();
+      // Equal config version but different limits: trust the store snapshot.
+      config_conflict =
+          quota_.config_version == quota.config_version() &&
+          (quota_.max_bytes.load() != quota.max_bytes() || quota_.max_inodes.load() != quota.max_inodes());
+      if (is_newer_config || config_conflict) {
+        quota_.max_bytes = quota.max_bytes();
+        quota_.max_inodes = quota.max_inodes();
+        quota_.config_version = quota.config_version();
+        is_change = true;
+      }
+
       if (quota_.version < quota.version()) {
-        quota_ = ToInnerQuota(quota);
+        quota_.used_bytes = quota.used_bytes();
+        quota_.used_inodes = quota.used_inodes();
+        quota_.version = quota.version();
         is_change = true;
       }
 
@@ -170,12 +190,21 @@ void Quota::Refresh(const QuotaEntry& quota, uint64_t timepoint, const std::stri
     }
   }
 
+  if (config_conflict) {
+    LOG(WARNING) << fmt::format(
+        "[quota.{}.{}] refresh config conflict with equal config_version({}), max_bytes({}->{}), "
+        "max_inodes({}->{}), reason({}).",
+        fs_id_, ino_, quota.config_version(), old_quota.max_bytes.load(), quota.max_bytes(),
+        old_quota.max_inodes.load(), quota.max_inodes(), reason);
+  }
+
   if (is_change) {
     LOG(INFO) << fmt::format(
-        "[quota.{}.{}] refresh quota({}->{}), timepoint({}) change_uuid({}) bytes({}/{}/{}) inodes({}/{}/{}) "
-        "reason({}).",
-        fs_id_, ino_, old_quota.version, quota.version(), timepoint, is_change_uuid, compact_usage.bytes,
-        quota.used_bytes(), quota.max_bytes(), compact_usage.inodes, quota.used_inodes(), quota.max_inodes(), reason);
+        "[quota.{}.{}] refresh quota(version {}->{}, config_version {}->{}), timepoint({}) change_uuid({}) "
+        "bytes({}/{}/{}) inodes({}/{}/{}) reason({}).",
+        fs_id_, ino_, old_quota.version, quota.version(), old_quota.config_version, quota.config_version(), timepoint,
+        is_change_uuid, compact_usage.bytes, quota.used_bytes(), quota.max_bytes(), compact_usage.inodes,
+        quota.used_inodes(), quota.max_inodes(), reason);
   }
 }
 
@@ -188,6 +217,7 @@ Quota::InnerQuota Quota::ToInnerQuota(const QuotaEntry& quota) {
       .uuid = quota.uuid(),
       .version = quota.version(),
       .create_time_ns = quota.create_time_ns(),
+      .config_version = quota.config_version(),
   };
 }
 
@@ -200,6 +230,7 @@ QuotaEntry Quota::ToQuotaEntry(const InnerQuota& inner_quota) {
   quota.set_uuid(inner_quota.uuid);
   quota.set_version(inner_quota.version);
   quota.set_create_time_ns(inner_quota.create_time_ns);
+  quota.set_config_version(inner_quota.config_version);
 
   return quota;
 }

@@ -138,6 +138,9 @@ def test_directory_quota_rejects_excess_usage(quota_dir, quota_api):
         with pytest.raises(OSError) as exc:
             _write_and_sync(first, b"b" * 4097, "ab")
         assert exc.value.errno in _QUOTA_ERRNOS
+        assert os.path.getsize(first) == 4096
+        with open(first, "rb") as stream:
+            assert stream.read() == b"a" * 4096
         assert quota_api.values(quota_api.wait_for_values(
             lambda: quota_api.get_dir_quota(inode), expected
         )) == expected

@@ -1685,6 +1685,8 @@ class RenameOperation : public Operation {
 
     bool is_same_parent{false};
     bool is_exist_new_dentry{false};
+    // overwritten target is gone: not moved to trash, no hardlink left
+    bool is_prev_new_deleted{false};
   };
 
   OpType GetOpType() const override { return OpType::kRename; }

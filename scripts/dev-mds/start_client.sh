@@ -179,7 +179,13 @@ function start() {
         --daemonize=true 2>&1 > $log_dir/out
     fi
 
-
+    # daemonized: the mount, not the exit code, proves the client is up
+    for _ in {1..10}; do
+        mountpoint -q ${mountpoint_dir} && return 0
+        sleep 1
+    done
+    echo "error: ${mountpoint_dir} not mounted, see ${log_dir}" >&2
+    return 1
 }
 
 if [ ${FLAGS_stop} = 0 ]; then
