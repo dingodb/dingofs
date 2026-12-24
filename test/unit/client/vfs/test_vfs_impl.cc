@@ -851,6 +851,8 @@ TEST_F(VFSImplTest, Fsync_MetaFlushFailureReturnedAfterDataFlushSuccess) {
       .WillOnce(Return(Status::OK()));
   EXPECT_CALL(*mock_meta_system_, Flush(_, kFsyncIno, fh))
       .WillOnce(Return(Status::Internal("metadata flush failed")));
+  EXPECT_CALL(*mock_meta_system_, RollbackFile(_, kFsyncIno, fh))
+      .WillOnce(Return(Status::OK()));
 
   Status s = vfs_->Fsync(ctx_, kFsyncIno, /*datasync=*/0, fh);
   EXPECT_FALSE(s.ok());
@@ -859,6 +861,39 @@ TEST_F(VFSImplTest, Fsync_MetaFlushFailureReturnedAfterDataFlushSuccess) {
   EXPECT_CALL(*mock_meta_system_, Close(_, kFsyncIno, fh))
       .WillOnce(Return(Status::OK()));
   EXPECT_TRUE(vfs_->Release(ctx_, kFsyncIno, fh).ok());
+}
+
+TEST_F(VFSImplTest, Flush_MetaFlushFailureTriggersRollbackAndKeepsError) {
+  auto writer_table = std::make_unique<WriterTable>(mock_hub_);
+  ON_CALL(*mock_hub_, GetWriterTable())
+      .WillByDefault(Return(writer_table.get()));
+  EXPECT_CALL(*mock_hub_, GetWriterTable()).Times(AnyNumber());
+
+  constexpr Ino kFlushIno = 406;
+  uint64_t fh = 0;
+  ASSERT_TRUE(vfs_->Open(ctx_, kFlushIno, O_WRONLY, &fh, nullptr).ok());
+
+  const char data[] = "flush metadata quota";
+  uint64_t written = 0;
+  EXPECT_CALL(*mock_meta_system_, Write(_, kFlushIno, _, 0, sizeof(data), fh))
+      .WillOnce(Return(Status::OK()));
+  ASSERT_TRUE(
+      vfs_->Write(ctx_, kFlushIno, data, sizeof(data), 0, fh, &written).ok());
+
+  EXPECT_CALL(*mock_meta_system_, WriteSlice(_, kFlushIno, _, 0, _))
+      .WillOnce(Return(Status::OK()));
+  EXPECT_CALL(*mock_meta_system_, Flush(_, kFlushIno, fh))
+      .WillOnce(Return(Status::NoSpace("quota exceeded")));
+  EXPECT_CALL(*mock_meta_system_, RollbackFile(_, kFlushIno, fh))
+      .WillOnce(Return(Status::Internal("rollback failed")));
+
+  Status s = vfs_->Flush(ctx_, kFlushIno, fh);
+  EXPECT_TRUE(s.IsNoSpace()) << s.ToString();
+  EXPECT_NE(s.ToString().find("quota exceeded"), std::string::npos);
+
+  EXPECT_CALL(*mock_meta_system_, Close(_, kFlushIno, fh))
+      .WillOnce(Return(Status::OK()));
+  EXPECT_TRUE(vfs_->Release(ctx_, kFlushIno, fh).ok());
 }
 
 // --- 10. Unlink internal file returns EPERM ---

@@ -772,12 +772,15 @@ Status VFSImpl::Flush(ContextSPtr ctx, Ino ino, uint64_t fh) {
   }
 
   s = meta_system_->Flush(ctx, ino, fh);
+  if (!s.ok()) {
+    RollbackFile(ctx, ino, fh);
+  }
 
   return s;
 }
 
 void VFSImpl::RollbackFile(ContextSPtr ctx, Ino ino, uint64_t fh) {
-  // Data flush failed: this round of writes is abandoned (ADR-0003). Ask the
+  // Flush failed: this round of writes is abandoned (ADR-0003). Ask the
   // meta system to conditionally shrink the file length back to the flush
   // checkpoint. Best-effort: on failure only log; the caller still returns
   // the original flush error, and a later user-visible failure point
@@ -861,7 +864,11 @@ Status VFSImpl::Fsync(ContextSPtr ctx, Ino ino, int datasync, uint64_t fh) {
   }
 
   if (datasync == 0) {
-    return meta_system_->Flush(ctx, ino, fh);
+    Status s = meta_system_->Flush(ctx, ino, fh);
+    if (!s.ok()) {
+      RollbackFile(ctx, ino, fh);
+    }
+    return s;
   }
 
   return Status::OK();
