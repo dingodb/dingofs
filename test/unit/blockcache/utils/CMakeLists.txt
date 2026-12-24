@@ -29,3 +29,16 @@ target_link_libraries(test_blockcache_utils
   protobuf::libprotobuf
   ${TEST_DEPS_WITHOUT_MAIN}
 )
+
+add_executable(test_daemonize_fork_fallback
+  ${PROJECT_SOURCE_DIR}/src/blockcache/utils/daemonize.cc
+  test_daemonize.cc
+)
+target_compile_features(test_daemonize_fork_fallback PRIVATE cxx_std_20)
+target_compile_definitions(test_daemonize_fork_fallback PRIVATE
+  DINGOFS_DAEMONIZE_FORCE_FORK_FALLBACK
+)
+target_link_libraries(test_daemonize_fork_fallback ${TEST_DEPS})
+set_target_properties(test_daemonize_fork_fallback PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY ${TEST_EXECUTABLE_OUTPUT_PATH}
+)
