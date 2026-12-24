@@ -19,13 +19,16 @@
 #include <fcntl.h>
 #include <glog/logging.h>
 #include <spawn.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -66,7 +69,71 @@ int TakeReadyFd() {
   return inherited ? fd : -1;
 }
 
-static int Spawn(const std::vector<std::string>& argv, int ready, pid_t* pid) {
+#if !DINGOFS_DAEMONIZE_USE_POSIX_SPAWN_CLOSEFROM
+#if defined(SYS_close_range)
+static constexpr long kCloseRangeSyscall = SYS_close_range;
+#elif defined(__NR_close_range)
+static constexpr long kCloseRangeSyscall = __NR_close_range;
+#elif defined(__linux__) && defined(__LP64__) && \
+    (defined(__x86_64__) || defined(__aarch64__))
+// Older headers omit the syscall number on these two Linux ABIs.
+static constexpr long kCloseRangeSyscall = 436;
+#else
+static constexpr long kCloseRangeSyscall = -1;
+#endif
+
+// Only async-signal-safe operations are used after fork, until execve.
+static void ExecChild(int read_fd, int ready, int max_fd, char** args,
+                      char** env) {
+  close(read_fd);  // Free a slot even when the parent's fd table is full.
+  int error_fd = ready;
+  if (dup2(ready, kReadyFd) == -1) {
+    goto fail;
+  }
+  error_fd = kReadyFd;
+  if (ready != kReadyFd) {
+    close(ready);
+  }
+  if (fcntl(kReadyFd, F_SETFD, 0) == -1) {
+    goto fail;
+  }
+  {
+    const int null_fd = open("/dev/null", O_RDONLY);
+    if (null_fd == -1 || dup2(null_fd, STDIN_FILENO) == -1) {
+      goto fail;
+    }
+    if (null_fd != STDIN_FILENO) {
+      close(null_fd);
+    }
+  }
+  for (const int fd : {STDOUT_FILENO, STDERR_FILENO}) {
+    if (fcntl(fd, F_GETFD) != 0) {
+      const int null_fd = open("/dev/null", O_WRONLY);
+      if (null_fd == -1 || dup2(null_fd, fd) == -1) {
+        goto fail;
+      }
+      if (null_fd != fd) {
+        close(null_fd);
+      }
+    }
+  }
+  if (kCloseRangeSyscall < 0 ||
+      syscall(kCloseRangeSyscall, kReadyFd + 1, ~0U, 0) == -1) {
+    for (int fd = kReadyFd + 1; fd < max_fd; ++fd) {
+      close(fd);
+    }
+  }
+  execve(args[0], args, env);
+fail:
+  const int error = errno;
+  (void)!write(error_fd, "E", 1);
+  (void)!write(error_fd, &error, sizeof(error));
+  _exit(127);
+}
+#endif
+
+static int Spawn(const std::vector<std::string>& argv, int read_fd, int ready,
+                 pid_t* pid) {
   std::vector<char*> args;
   args.reserve(argv.size() + 1);
   for (const auto& arg : argv) {
@@ -84,6 +151,8 @@ static int Spawn(const std::vector<std::string>& argv, int ready, pid_t* pid) {
   }
   env.push_back(nullptr);
 
+#if DINGOFS_DAEMONIZE_USE_POSIX_SPAWN_CLOSEFROM
+  (void)read_fd;
   posix_spawn_file_actions_t actions;
   int rc = posix_spawn_file_actions_init(&actions);
   if (rc != 0) {
@@ -105,6 +174,23 @@ static int Spawn(const std::vector<std::string>& argv, int ready, pid_t* pid) {
   }
   posix_spawn_file_actions_destroy(&actions);
   return rc;
+#else
+  rlimit limit{};
+  if (getrlimit(RLIMIT_NOFILE, &limit) == -1) {
+    return errno;
+  }
+  const int max_fd =
+      static_cast<int>(std::min(limit.rlim_max, static_cast<rlim_t>(INT_MAX)));
+  const pid_t child = fork();
+  if (child == -1) {
+    return errno;
+  }
+  if (child == 0) {
+    ExecChild(read_fd, ready, max_fd, args.data(), env.data());
+  }
+  *pid = child;
+  return 0;
+#endif
 }
 
 static pid_t Wait(pid_t pid, int* status, int options) {
@@ -157,7 +243,7 @@ int StartDaemon(const std::vector<std::string>& argv) {
     return 1;
   }
   pid_t pid = -1;
-  const int rc = Spawn(argv, ready[1], &pid);
+  const int rc = Spawn(argv, ready[0], ready[1], &pid);
   close(ready[1]);
   if (rc != 0) {
     close(ready[0]);
@@ -171,6 +257,28 @@ int StartDaemon(const std::vector<std::string>& argv) {
   char byte = 0;
   ssize_t n;
   while ((n = read(ready[0], &byte, 1)) < 0 && errno == EINTR) {
+  }
+  if (n == 1 && byte == 'E') {
+    int error = 0;
+    size_t received = 0;
+    while (received < sizeof(error)) {
+      const ssize_t count =
+          read(ready[0], reinterpret_cast<char*>(&error) + received,
+               sizeof(error) - received);
+      if (count > 0) {
+        received += count;
+      } else if (count == 0 || errno != EINTR) {
+        break;
+      }
+    }
+    close(ready[0]);
+    if (received == sizeof(error)) {
+      (void)Wait(pid, nullptr, 0);
+      std::cerr << "Fail to start " << argv[0] << ": " << strerror(error)
+                << "\n";
+      return 1;
+    }
+    return Reap(pid, name);
   }
   close(ready[0]);
   return n == 1 && byte == '1' ? 0 : Reap(pid, name);
