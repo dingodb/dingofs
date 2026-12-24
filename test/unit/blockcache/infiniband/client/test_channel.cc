@@ -24,6 +24,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <string>
 #include <utility>
 
 #include "blockcache/common/status.h"
@@ -33,6 +34,7 @@
 #include "blockcache/infiniband/common/protocol.h"
 #include "blockcache/infiniband/connection/connection.h"
 #include "common/options/cache.h"
+#include "dingofs/cache.pb.h"
 #include "test/unit/blockcache/base/runtime.h"
 #include "test/unit/blockcache/infiniband/rdma.h"
 
@@ -98,10 +100,21 @@ class ChannelTest : public ::testing::Test {
         [this] { return channel_->conn_->Shutdown(); });
   }
 
+  // Starts a call the server never answers: it parks on the reply.
+  Future<Status> StartCall() {
+    return channel_->CallMethod({.request = &request_, .response = &response_});
+  }
+
+  // Breaks the channel's connection, as a dead peer would.
+  void FailConnection() { channel_->conn_->FailIfIdle(0); }
+
   gflags::FlagSaver flag_saver_;
+  test::LongTaskQuota quota_;
   ScopedRuntime runtime_;
   ConnectionUPtr server_;
   std::unique_ptr<Channel> channel_;
+  pb::blockcache::GetNodeInfoRequest request_;
+  pb::blockcache::GetNodeInfoResponse response_;
 };
 
 TEST_F(ChannelTest, OnMessageReceived) {
@@ -113,6 +126,26 @@ TEST_F(ChannelTest, OnMessageReceived) {
   ASSERT_TRUE(status.ok()) << status.ToString();
   EXPECT_TRUE(WaitUntil(kShard, [this] { return !channel_->Alive(); }));
   EXPECT_TRUE(RunOnShard(kShard, [this] { return ShutdownConnection(); }));
+}
+
+TEST_F(ChannelTest, Shutdown) {
+  // A call the connection's failure woke, but that has not resumed yet,
+  // holds the shutdown even when the connection has nothing left to drain:
+  // the channel must outlive it.
+  const auto [early, status] =
+      RunOnShard(kShard, [this]() -> Future<std::pair<bool, Status>> {
+        Future<Status> call = StartCall();
+        FailConnection();
+        test::PollCompletions();  // drains the connection; the call stays
+                                  // queued behind this task
+        Future<> shutdown = channel_->Shutdown();
+        const bool early = shutdown.Available() && !call.Available();
+        co_await std::move(shutdown);
+        const Status status = co_await std::move(call);
+        co_return std::pair<bool, Status>{early, status};
+      });
+  EXPECT_FALSE(early) << "the channel shut down under a call";
+  EXPECT_FALSE(status.ok());
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-capturing-lambda-coroutines)

@@ -38,7 +38,9 @@
 #include "blockcache/infiniband/client/context.h"
 #include "blockcache/infiniband/common/protocol.h"
 #include "blockcache/infiniband/connection/connection.h"
+#include "blockcache/infiniband/connection/poller.h"
 #include "blockcache/infiniband/connection/queue_pairs.h"
+#include "common/options/cache.h"
 
 namespace dingofs {
 namespace blockcache {
@@ -124,6 +126,34 @@ inline Future<Status> SendMessage(Connection* conn, MessageType type) {
       Protocol::EncodeMessage(MessageBuffer{buffer->data, buffer->capacity},
                               {.type = type}, /*body=*/nullptr);
   co_return conn->RDMASend(buffer);
+}
+
+// Raises the task quota to 100ms, so a task that reaps completions in place
+// (PollCompletions) is rarely preempted: a preempted task yields even at a
+// ready future. The pollers run at preemption ticks while a task yields in a
+// loop, so a drain then takes up to a tick. Declare it after any FlagSaver
+// and before the ScopedRuntime, which reads the quota when it starts.
+struct LongTaskQuota {
+  LongTaskQuota() { FLAGS_task_quota_us = 100 * 1000; }
+};
+
+// Reaps this shard's completions in place, without yielding, until none has
+// come for 1ms (for 2ms to 20ms): the tasks they wake stay queued behind the
+// caller. Under a LongTaskQuota.
+inline void PollCompletions() {
+  using Clock = std::chrono::steady_clock;
+  InfinibandPoller* poller = ThisInfinibandContext()->poller.get();
+  const Clock::time_point start = Clock::now();
+  Clock::time_point last = start;
+  for (Clock::time_point now = start;
+       now - start < std::chrono::milliseconds(20); now = Clock::now()) {
+    if (poller->Poll()) {
+      last = now;
+    } else if (now - last >= std::chrono::milliseconds(1) &&
+               now - start >= std::chrono::milliseconds(2)) {
+      break;
+    }
+  }
 }
 
 // Shuts `shutdown` (a callable returning Future<bool>: whether it is at

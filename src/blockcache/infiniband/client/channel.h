@@ -22,6 +22,7 @@
 #include "blockcache/common/status.h"
 #include "blockcache/core/memory/buffer_view.h"
 #include "blockcache/core/reactor/coroutine.h"
+#include "blockcache/core/reactor/gate.h"
 #include "blockcache/infiniband/base/memory_registry.h"
 #include "blockcache/infiniband/client/context.h"
 #include "blockcache/infiniband/client/dialer.h"
@@ -79,6 +80,7 @@ class Channel final : public blockcache::Channel {
   ConnectionUPtr conn_;
   const MemoryRegistry* registry_;
   InflightRpcTable<StatusOr<ReplyCode>> inflight_rpcs_;
+  Gate gate_;  // held by every call; Shutdown waits for them to leave
 };
 
 }  // namespace infiniband
