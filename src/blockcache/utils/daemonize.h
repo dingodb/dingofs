@@ -20,6 +20,15 @@
 #include <string>
 #include <vector>
 
+#if !defined(DINGOFS_DAEMONIZE_USE_POSIX_SPAWN_CLOSEFROM)
+#if !defined(DINGOFS_DAEMONIZE_FORCE_FORK_FALLBACK) && defined(__GLIBC__) && \
+    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
+#define DINGOFS_DAEMONIZE_USE_POSIX_SPAWN_CLOSEFROM 1
+#else
+#define DINGOFS_DAEMONIZE_USE_POSIX_SPAWN_CLOSEFROM 0
+#endif
+#endif
+
 namespace dingofs {
 namespace blockcache {
 

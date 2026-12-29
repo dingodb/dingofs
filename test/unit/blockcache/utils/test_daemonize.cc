@@ -248,6 +248,78 @@ TEST(DaemonizeTest, Detach) {
   EXPECT_EQ(::getsid(0), sid);
 }
 
+TEST(DaemonizeTest, StartWithFdThreeFreeAndNoSpareFd) {
+  const pid_t child = ::fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    for (int fd = 3; fd < 64; ++fd) {
+      ::close(fd);
+    }
+    rlimit limits{};
+    if (::getrlimit(RLIMIT_NOFILE, &limits) != 0 || limits.rlim_cur < 5) {
+      _exit(77);
+    }
+    limits.rlim_cur = 5;
+    if (::setrlimit(RLIMIT_NOFILE, &limits) != 0) {
+      _exit(77);
+    }
+    _exit(StartDaemon(GetShArgv("printf 1 >&3")) == 0 ? 0 : 1);
+  }
+  int status = 0;
+  ASSERT_EQ(::waitpid(child, &status, 0), child);
+  ASSERT_TRUE(WIFEXITED(status));
+  if (WEXITSTATUS(status) == 77) {
+    GTEST_SKIP() << "Need RLIMIT_NOFILE >= 5";
+  }
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+TEST(DaemonizeTest, AcceptReadinessWithTrailingBytes) {
+  EXPECT_EQ(StartDaemon(GetShArgv("printf '1\\n' >&3")), 0);
+}
+
+TEST(DaemonizeTest, StartWithNoFdLeftAfterReadyPipe) {
+  rlimit limits{};
+  ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &limits), 0);
+  const rlim_t tight_limit = GetLowestFreeFd() + 2;
+  if (limits.rlim_cur < tight_limit) {
+    GTEST_SKIP() << "Need two free fds for the ready pipe";
+  }
+
+  rlimit tight = limits;
+  tight.rlim_cur = tight_limit;
+  ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &tight), 0);
+  const int rc = StartDaemon(GetShArgv("printf 1 >&3"));
+  const int restore_rc = ::setrlimit(RLIMIT_NOFILE, &limits);
+  ASSERT_EQ(restore_rc, 0);
+  EXPECT_EQ(rc, 0);
+}
+
+TEST(DaemonizeTest, CloseInheritedFdAboveSoftLimit) {
+  rlimit limits{};
+  ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &limits), 0);
+  constexpr int kSoftLimit = 32;
+  if (limits.rlim_cur <= kSoftLimit + 1) {
+    GTEST_SKIP() << "Need an fd above the test limit";
+  }
+  const int fd = ::fcntl(STDERR_FILENO, F_DUPFD, kSoftLimit + 1);
+  ASSERT_GT(fd, kSoftLimit);
+  const auto argv = GetShArgv("test -L /proc/$$/fd/" + std::to_string(fd) +
+                              " && exit 41; exit 42");
+
+  rlimit tight = limits;
+  tight.rlim_cur = kSoftLimit;
+  const int lowered = ::setrlimit(RLIMIT_NOFILE, &tight);
+  // Without a ready notification StartDaemon reaps the shell and returns its
+  // exit code, so 42 confirms that the shell ran and did not inherit fd.
+  const int rc = lowered == 0 ? StartDaemon(argv) : -1;
+  EXPECT_EQ(::setrlimit(RLIMIT_NOFILE, &limits), 0);
+  EXPECT_EQ(::fcntl(fd, F_GETFD), 0);
+  EXPECT_EQ(::close(fd), 0);
+  ASSERT_EQ(lowered, 0);
+  EXPECT_EQ(rc, 42);
+}
+
 TEST(DaemonizeTest, StartDaemon) {
   {
     TempDir dir;
@@ -375,7 +447,11 @@ TEST(DaemonizeTest, StartDaemon) {
     std::string out;
     std::string err;
     EXPECT_EQ(RunStartDaemon({"/nonexistent/sh"}, &out, &err), 1);
+#if DINGOFS_DAEMONIZE_USE_POSIX_SPAWN_CLOSEFROM
     EXPECT_EQ(out, "");
+#else
+    EXPECT_THAT(out, HasSubstr("Waiting for sh (pid "));
+#endif
     EXPECT_EQ(err,
               "Fail to start /nonexistent/sh: No such file or directory\n");
     EXPECT_EQ(GetPipeFds(), pipes);

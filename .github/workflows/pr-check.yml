@@ -106,6 +106,7 @@ jobs:
           # Run the focused version regression and the client unit tests.
           ./build/bin/test/test_common --gtest_filter=VersionTest.* --gtest_color=yes
           ./build/bin/test/test_client --gtest_color=yes
+          ./build/bin/test/test_daemonize_fork_fallback --gtest_color=yes
           EOF
           chmod +x /mnt/dingofs/test.sh
 
