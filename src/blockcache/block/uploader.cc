@@ -16,6 +16,7 @@
 
 #include "blockcache/block/uploader.h"
 
+#include <absl/cleanup/cleanup.h>
 #include <brpc/reloadable_flags.h>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
@@ -27,6 +28,7 @@
 
 #include "blockcache/core/runtime/smp.h"
 #include "blockcache/utils/align.h"
+#include "blockcache/utils/time.h"
 
 namespace dingofs {
 namespace blockcache {
@@ -57,7 +59,11 @@ Future<> Uploader::Start() {
 
 Future<> Uploader::Shutdown() {
   running_ = false;
+  ++wake_epoch_;
   queue_.clear();
+  retry_queue_.clear();
+  next_time_drain_ns_ = 0;
+  min_ready_at_ns_ = UINT64_MAX;
   return gate_.Close();
 }
 
@@ -67,7 +73,50 @@ void Uploader::Enqueue(BlockHandle handle) {
     LOG(WARNING) << "Fail to enqueue " << handle << "  for uploader is down";
     return;
   }
-  queue_.push_back(handle);
+  queue_.push_back({handle});
+}
+
+void Uploader::WakeRetry() {
+  DCHECK(HasReactor());
+  ++wake_epoch_;
+}
+
+void Uploader::DrainRetryQueueIfDue() {
+  if (retry_queue_.empty()) return;
+  const uint64_t now_ns = TimestampNs();
+  if (wake_epoch_ == last_drained_epoch_ &&
+      (now_ns < min_ready_at_ns_ || now_ns < next_time_drain_ns_)) {
+    return;
+  }
+
+  min_ready_at_ns_ = UINT64_MAX;
+  std::erase_if(retry_queue_, [&](const RetryEntry& entry) {
+    if (now_ns >= entry.ready_at_ns ||
+        (entry.wake_on_disk_recover && wake_epoch_ != entry.op_epoch)) {
+      queue_.push_back(entry.item);
+      return true;
+    }
+    min_ready_at_ns_ = std::min(min_ready_at_ns_, entry.ready_at_ns);
+    return false;
+  });
+  last_drained_epoch_ = wake_epoch_;
+  next_time_drain_ns_ = now_ns + kIdleSleepMs * kNsPerMs;
+}
+
+void Uploader::ScheduleRetry(PendingBlock item, uint64_t op_epoch,
+                             bool wake_on_disk_recover) {
+  if (!running_) return;
+  if (item.retry_count < UINT32_MAX) ++item.retry_count;
+  // Recovery may have raced the failed operation before it could park.
+  if (wake_on_disk_recover && wake_epoch_ != op_epoch) {
+    queue_.push_back(item);
+    return;
+  }
+  const uint64_t delay_ms = std::max(
+      uint64_t{FLAGS_upload_stage_retry_delay_s} * 1000, kMinRetryDelayMs);
+  const uint64_t ready_at_ns = TimestampNs() + delay_ms * kNsPerMs;
+  retry_queue_.push_back({item, ready_at_ns, op_epoch, wake_on_disk_recover});
+  min_ready_at_ns_ = std::min(min_ready_at_ns_, ready_at_ns);
 }
 
 Future<> Uploader::Worker() {
@@ -75,16 +124,21 @@ Future<> Uploader::Worker() {
   CHECK(holder.ok()) << "Uploader is shutdown";
 
   while (running_) {
+    if (NeedPreempt()) {
+      co_await Yield();
+      if (!running_) break;
+    }
+    DrainRetryQueueIfDue();
     if (queue_.empty() || inflight_ >= max_inflight_) {
       co_await Sleep(std::chrono::milliseconds(kIdleSleepMs));
       continue;
     }
 
-    const BlockHandle handle = queue_.front();
+    const auto item = queue_.front();
     queue_.pop_front();
-    UploadingBlock block{.handle = handle, .holder = Gate::Holder(gate_)};
+    UploadingBlock block{.item = item, .holder = Gate::Holder(gate_)};
     if (!block.holder.ok()) {
-      co_return;
+      break;
     }
 
     ++inflight_;
@@ -93,45 +147,69 @@ Future<> Uploader::Worker() {
 }
 
 Future<> Uploader::UploadOne(UploadingBlock block) {
-  const Status status = co_await SendToStorage(block.handle);
-  if (status.ok()) {
-    const Status removed = co_await store_->RemoveStage(block.handle);
-    LOG_IF(WARNING, !removed.ok() && !IsGone(removed))
-        << "Fail to remove the uploaded " << block.handle << ": "
-        << removed.ToString();
-  } else if (IsGone(status)) {
-    LOG(WARNING) << "Fail to upload stage " << block.handle
-                 << " that is already gone: " << status.ToString();
-  } else {
-    LOG(WARNING) << "Fail to upload stage " << block.handle
-                 << ", it will retry " << FLAGS_upload_stage_retry_delay_s
-                 << " seconds: " << status.ToString();
-    (void)RetryLater(std::move(block));
+  absl::Cleanup release_slot = [this] { --inflight_; };
+  auto& item = block.item;
+  const BlockHandle handle = item.handle;
+  auto log_retry = [&](const char* op, const Status& status,
+                       bool severe = false) {
+    if (severe || item.retry_count >= kErrorLogRetryThreshold) {
+      LOG_EVERY_SECOND(ERROR)
+          << op << " failed for " << handle << ": " << status.ToString();
+    } else {
+      LOG_EVERY_SECOND(WARNING)
+          << op << " failed for " << handle << ": " << status.ToString();
+    }
+  };
+
+  if (!item.uploaded) {
+    if (!running_) co_return;
+    if (handle.size == 0) {
+      LOG_EVERY_SECOND(ERROR) << "Zero-sized staged block " << handle;
+      co_return;
+    }
+    const uint64_t op_epoch = wake_epoch_;
+    std::unique_ptr<char, decltype(&std::free)> buffer(
+        AlignedAlloc(handle.size), &std::free);
+    if (!buffer) {
+      log_retry("Allocate",
+                Status::OutOfMemory("no memory for upload scratch"));
+      ScheduleRetry(item, op_epoch, false);
+      co_return;
+    }
+    const Status loaded =
+        co_await store_->Load(handle, 0, handle.size, buffer.get());
+    if (loaded.IsNotFound()) {
+      LOG_EVERY_SECOND(WARNING)
+          << "Fail to upload stage " << handle
+          << " that is already gone: " << loaded.ToString();
+      co_return;
+    }
+    if (!loaded.ok()) {
+      const bool wake = !loaded.IsNotExist() && !loaded.IsOutOfRange();
+      log_retry("Load", loaded, !wake);
+      ScheduleRetry(item, op_epoch, wake);
+      co_return;
+    }
+    if (!running_) co_return;
+    const BufferView view(buffer.get(), handle.size);
+    const Status put = co_await storage_->Put(
+        handle, {&view, 1}, {.max_tries = FLAGS_upload_stage_max_tries});
+    buffer.reset();
+    if (!put.ok()) {
+      log_retry("Put", put);
+      ScheduleRetry(item, wake_epoch_, false);
+      co_return;
+    }
+    item.uploaded = true;
   }
 
-  --inflight_;
-}
-
-Future<Status> Uploader::SendToStorage(BlockHandle handle) {
-  char* buffer = AlignedAlloc(handle.size);
-  if (buffer == nullptr) {
-    co_return Status::OutOfMemory("no memory for upload scratch");
+  // Finish a successful Put even if shutdown began while it was in flight.
+  const uint64_t op_epoch = wake_epoch_;
+  const Status removed = co_await store_->RemoveStage(handle);
+  if (!removed.ok() && !removed.IsNotFound()) {
+    log_retry("RemoveStage", removed);
+    ScheduleRetry(item, op_epoch, true);
   }
-
-  Status status = co_await store_->Load(handle, 0, handle.size, buffer);
-  if (status.ok()) {
-    const BufferView block(buffer, handle.size);
-    status = co_await storage_->Put(
-        handle, {&block, 1}, {.max_tries = FLAGS_upload_stage_max_tries});
-  }
-  std::free(buffer);
-  co_return status;
-}
-
-Future<> Uploader::RetryLater(UploadingBlock block) {
-  co_await SleepWhile([this] { return running_; },
-                      uint64_t{FLAGS_upload_stage_retry_delay_s} * 1000);
-  Enqueue(block.handle);
 }
 
 }  // namespace blockcache

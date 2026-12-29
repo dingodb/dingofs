@@ -84,7 +84,7 @@ DiskCache::DiskCache(DiskOption option)
 
 DiskCache::~DiskCache() { UnregisterDiskCacheVars(&vars_); }
 
-Future<Status> DiskCache::Start(UploadFunc uploader) {
+Future<Status> DiskCache::Start(UploadFunc uploader, RecoverFunc on_recover) {
   CHECK(!running_) << "disk cache already started";
   CHECK(uploader != nullptr) << "a disk cache needs somewhere to send staged "
                                 "blocks";
@@ -111,7 +111,7 @@ Future<Status> DiskCache::Start(UploadFunc uploader) {
 
   (void)loader_->Start(std::move(uploader));
   (void)manager_->Start();
-  (void)health_->Start();
+  (void)health_->Start(std::move(on_recover));
   (void)PublishGauges();
   vars_.running = 1;
 
@@ -165,17 +165,77 @@ Future<Status> DiskCache::Stage(BlockHandle handle, BufferViews block) {
   co_return Status::OK();
 }
 
-Future<Status> DiskCache::RemoveStage(BlockHandle handle) {
-  const std::optional<CacheManager::Entry> entry = manager_->Find(handle);
-  if (!entry) {
-    co_return Status::NotFound("no such block");
-  } else if (!entry->staged) {
-    co_return Status::OK();
+namespace {
+Future<Status> ProbeStageDisk(HealthChecker& health) {
+  const LockProbe probe = co_await health.ProbeLockFile();
+  if (probe == LockProbe::kMissing) {
+    co_return Status::CacheDown("disk lock file missing");
   }
+  if (probe == LockProbe::kError) {
+    co_return Status::IoError("failed to verify disk lock file");
+  }
+  if (!health.IsNormal()) co_return Status::CacheDown("disk cache is down");
+  co_return Status::OK();
+}
 
-  const Status status = co_await localfs_->Unlink(GetStagePath(entry->handle));
-  if (!status.ok() && !status.IsNotExist()) {  // unlink failed
-    co_return status;
+Future<Status> CheckStageParent(HealthChecker& health,
+                                const std::string& path) {
+  const auto parent = std::filesystem::path(path).parent_path().string();
+  const auto dir = co_await FileSystem::StatPath(parent);
+  if (dir.ok()) co_return Status::OK();
+  if (dir.status().Errno() == ENODEV) {
+    health.MarkDown("device unavailable on stage parent dir stat");
+    co_return Status::CacheDown("disk device unavailable");
+  }
+  if (dir.status().IsNotExist()) {
+    co_return Status::CacheDown("stage parent directory missing");
+  }
+  health.IoError();
+  co_return Status::IoError("cannot stat stage parent dir: " +
+                            dir.status().ToString());
+}
+}  // namespace
+
+Future<Status> DiskCache::RemoveStage(BlockHandle handle) {
+  const auto entry = manager_->Find(handle);
+  if (!entry) co_return Status::NotFound("no such block");
+  if (!entry->staged) co_return Status::OK();
+
+  const Status check = Check(kWantExec);
+  if (!check.ok()) co_return check;
+
+  const auto path = GetStagePath(entry->handle);
+  bool unlinked = false;
+  // The directory may have returned between unlink and the lock probe.
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const Status status = co_await localfs_->Unlink(path);
+    if (status.ok()) {
+      unlinked = true;
+      break;
+    }
+    if (!status.IsNotExist()) co_return status;
+    const auto cur = manager_->Find(handle);
+    if (!cur || !cur->staged) co_return Status::OK();
+    if (status.Errno() == ENODEV) {
+      health_->MarkDown("device unavailable on stage unlink");
+      co_return Status::CacheDown("disk device unavailable");
+    }
+    const Status probe = co_await ProbeStageDisk(*health_);
+    if (!probe.ok()) co_return probe;
+    const Status parent = co_await CheckStageParent(*health_, path);
+    if (!parent.ok()) co_return parent;
+  }
+  if (!unlinked) {
+    const auto st = co_await FileSystem::StatPath(path);
+    if (st.ok()) {
+      co_return Status::CacheDown("stage file reappeared during unlink");
+    }
+    if (!st.status().IsNotExist()) co_return st.status();
+    if (st.status().Errno() == ENODEV) {
+      health_->MarkDown("device unavailable on stage stat");
+      co_return Status::CacheDown("disk device unavailable");
+    }
+    if (!health_->IsNormal()) co_return Status::CacheDown("disk cache is down");
   }
 
   manager_->EraseStage(handle);
@@ -208,38 +268,69 @@ Future<Status> DiskCache::Load(BlockHandle handle, uint64_t offset,
   CHECK_LE(offset + length, AlignUp<uint64_t>(handle.size, kIoAlign));
 
   const Status check = Check(kWantExec);
-  if (!check.ok()) {
-    co_return check;
-  }
+  if (!check.ok()) co_return check;
 
-  const std::optional<CacheManager::Entry> entry = manager_->Touch(handle);
-  if (!entry && !loader_->IsLoading()) {
+  auto miss = [this](Status status) {
     vars_.misses += 1;
-    co_return Status::NotFound("block not cached");
+    return status;
+  };
+  const auto entry = manager_->Touch(handle);
+  if (!entry && !loader_->IsLoading()) {
+    co_return miss(Status::NotFound("block not cached"));
   }
 
-  const bool staged = entry && entry->staged;
-  const std::string path =
-      staged ? GetStagePath(entry->handle) : GetCachePath(handle);
+  if (entry && entry->staged) {
+    const auto path = GetStagePath(entry->handle);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      const Status status =
+          co_await localfs_->ReadFile(path, offset, length, buffer);
+      if (status.ok()) {
+        vars_.hits += 1;
+        ThisLocalCacheVars().load_bytes += length;
+        co_return Status::OK();
+      }
+      if (!status.IsNotExist()) {
+        LOG_EVERY_SECOND(WARNING)
+            << "Fail to read staged block " << handle << " at " << path << ": "
+            << status.ToString();
+        co_return miss(status);
+      }
+      // RemoveStage can leave only the cache link while we await I/O.
+      auto cur = manager_->Find(handle);
+      if (!cur) co_return miss(Status::NotFound("block not cached"));
+      if (!cur->staged) break;
+      if (status.Errno() == ENODEV) {
+        health_->MarkDown("device unavailable on stage read");
+        co_return miss(Status::CacheDown("disk device unavailable"));
+      }
+      const Status probe = co_await ProbeStageDisk(*health_);
+      if (!probe.ok()) co_return miss(probe);
+      cur = manager_->Find(handle);
+      if (!cur) co_return miss(Status::NotFound("block not cached"));
+      if (!cur->staged) break;
+      const Status parent = co_await CheckStageParent(*health_, path);
+      if (!parent.ok()) co_return miss(parent);
+      if (attempt == 0) continue;
+      LOG_EVERY_SECOND(ERROR)
+          << "Staged block missing on healthy disk: " << handle << " at "
+          << path << ": " << status.ToString();
+      co_return miss(status);
+    }
+  }
 
-  Status status = co_await localfs_->ReadFile(path, offset, length, buffer);
+  const auto path = GetCachePath(handle);
+  const Status status =
+      co_await localfs_->ReadFile(path, offset, length, buffer);
   if (!status.ok()) {
     LOG_IF(WARNING, !status.IsNotExist())
         << "Drop unreadable cached block " << handle << " at " << path << ": "
         << status.ToString();
-    if (!staged) {
-      manager_->EraseCache(handle);
-    }
-    status = Status::NotFound("block not cached");
+    manager_->EraseCache(handle);
+    co_return miss(Status::NotFound("block not cached"));
   }
-
-  if (status.ok()) {
-    vars_.hits += 1;
-    ThisLocalCacheVars().load_bytes += length;
-  } else {
-    vars_.misses += 1;
-  }
-  co_return status;
+  vars_.hits += 1;
+  ThisLocalCacheVars().load_bytes += length;
+  co_return Status::OK();
 }
 
 Future<Status> DiskCache::Delete(BlockHandle handle) {

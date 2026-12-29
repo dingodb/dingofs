@@ -18,6 +18,7 @@
 #define DINGOFS_BLOCKCACHE_STORE_HEALTH_H_
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -29,6 +30,8 @@
 
 namespace dingofs {
 namespace blockcache {
+
+enum class LockProbe : uint8_t { kPresent = 0, kMissing = 1, kError = 2 };
 
 class HealthStateMachine {
  public:
@@ -43,38 +46,39 @@ class HealthStateMachine {
   void OnError(uint32_t n) { errors_ += n; }
 
   void Advance(uint32_t now_sec) {
-    switch (state_) {
-      case DiskHealth::kNormal:
-        if (errors_ > max_errors_) {
-          state_ = DiskHealth::kUnstable;
-          unstable_since_sec_ = now_sec;
-          ResetWindow(now_sec);
-        }
-        break;
-
-      case DiskHealth::kUnstable:
-        if (successes_ > min_successes_ && errors_ == 0) {
-          state_ = DiskHealth::kNormal;
-          ResetWindow(now_sec);
-        } else if (now_sec - unstable_since_sec_ >= down_after_seconds_) {
-          state_ = DiskHealth::kDown;
-        }
-        break;
-
-      case DiskHealth::kDown:
-        if (successes_ > min_successes_ && errors_ == 0) {
-          state_ = DiskHealth::kNormal;
-          ResetWindow(now_sec);
-        }
-        break;
+    if (!window_initialized_) {
+      window_start_sec_ = now_sec;
+      window_initialized_ = true;
+    }
+    if (state_ == DiskHealth::kNormal) {
+      if (errors_ > max_errors_) {
+        state_ = DiskHealth::kUnstable;
+        unstable_since_sec_ = now_sec;
+        ResetWindow(now_sec);
+      } else if (now_sec >= window_start_sec_ &&
+                 now_sec - window_start_sec_ >= tick_seconds_) {
+        ResetWindow(now_sec);
+      }
+      return;
     }
 
-    if (now_sec - window_start_sec_ >= tick_seconds_) {
+    if (errors_ > 0) {
       ResetWindow(now_sec);
+    } else if (successes_ > min_successes_) {
+      state_ = DiskHealth::kNormal;
+      ResetWindow(now_sec);
+    }
+    if (state_ == DiskHealth::kUnstable && now_sec >= unstable_since_sec_ &&
+        now_sec - unstable_since_sec_ >= down_after_seconds_) {
+      TransitionToDown(now_sec);
     }
   }
 
-  void TransitionToDown() { state_ = DiskHealth::kDown; }
+  void TransitionToDown(uint32_t now_sec) {
+    state_ = DiskHealth::kDown;
+    ResetWindow(now_sec);
+    window_initialized_ = true;
+  }
 
   DiskHealth state() const { return state_; }
 
@@ -89,6 +93,7 @@ class HealthStateMachine {
   const uint32_t max_errors_;
   const uint32_t min_successes_;
   const uint32_t down_after_seconds_;
+  bool window_initialized_ = false;
   uint32_t window_start_sec_ = 0;
   uint32_t unstable_since_sec_ = 0;
   uint32_t errors_ = 0;
@@ -104,10 +109,15 @@ class HealthChecker {
   HealthChecker(const HealthChecker&) = delete;
   HealthChecker& operator=(const HealthChecker&) = delete;
 
-  Future<> Start();
+  using RecoverFunc = std::function<void()>;
+  Future<> Start(RecoverFunc on_recover = {});
   Future<> Shutdown();
 
-  void IoSuccess() { health_state_.OnSuccess(1); }
+  void MarkDown(const char* reason);
+  Future<LockProbe> ProbeLockFile();
+  void IoSuccess() {
+    if (IsNormal()) health_state_.OnSuccess(1);
+  }
   void IoError() {
     health_state_.OnError(1);
     io_errors_++;
@@ -122,7 +132,7 @@ class HealthChecker {
   static constexpr uint32_t kProbeBytes = 4096;
 
   Future<> PeriodicCheckDisk();
-  Future<bool> CheckLockFile() const;
+  void AdvanceAndNotify();
   Future<bool> CheckDisk() const;
   Future<bool> WriteProbeFile(std::string path) const;
   Future<bool> ReadProbeFile(std::string path) const;
@@ -137,6 +147,8 @@ class HealthChecker {
   char* write_buffer_ = nullptr;
   char* read_buffer_ = nullptr;
   uint64_t io_errors_ = 0;
+  uint64_t down_epoch_ = 0;
+  RecoverFunc on_recover_;
   Gate gate_;
 };
 

@@ -53,7 +53,8 @@ class DiskCache final : public CacheStore {
   DiskCache(const DiskCache&) = delete;
   DiskCache& operator=(const DiskCache&) = delete;
 
-  Future<Status> Start(UploadFunc uploader) override;
+  Future<Status> Start(UploadFunc uploader,
+                       RecoverFunc on_recover = {}) override;
   Future<> Shutdown() override;
 
   Future<Status> Stage(BlockHandle handle, BufferViews block) override;

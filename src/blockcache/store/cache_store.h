@@ -34,13 +34,16 @@ using UploadFunc = std::function<void(BlockHandle handle)>;
 
 class CacheStore {
  public:
+  using RecoverFunc = std::function<void()>;
+
   virtual ~CacheStore() = default;
   CacheStore() = default;
 
   CacheStore(const CacheStore&) = delete;
   CacheStore& operator=(const CacheStore&) = delete;
 
-  virtual Future<Status> Start(UploadFunc uploader) = 0;
+  virtual Future<Status> Start(UploadFunc uploader,
+                               RecoverFunc on_recover = {}) = 0;
   virtual Future<> Shutdown() = 0;
 
   virtual Future<Status> Stage(BlockHandle handle, BufferViews block) = 0;

@@ -58,7 +58,8 @@ Future<Status> LocalCache::Start() {
   co_await uploader_->Start();
   co_await object_retriever_->Start();
   const Status status = co_await store_->Start(
-      [this](BlockHandle handle) { uploader_->Enqueue(handle); });
+      [this](BlockHandle handle) { uploader_->Enqueue(handle); },
+      [this] { uploader_->WakeRetry(); });
 
   if (!status.ok()) {
     co_return status;
@@ -113,9 +114,9 @@ Future<Status> LocalCache::Get(BlockHandle handle, uint64_t offset,
     co_return status;
   }
 
-  if (!option.retrieve_storage ||
-      !(status.IsNotFound() || status.IsCacheDown())) {
-    co_return status;
+  if (!option.retrieve_storage) {
+    co_return status.IsCacheDown() ? status
+                                   : Status::NotFound("block not cached");
   }
 
   if (length < FLAGS_max_range_size_kb * 1024 && length < handle.size) {

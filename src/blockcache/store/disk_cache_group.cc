@@ -31,11 +31,12 @@ DiskCacheGroup::DiskCacheGroup(const std::vector<DiskOption>& options) {
   }
 }
 
-Future<Status> DiskCacheGroup::Start(UploadFunc uploader) {
+Future<Status> DiskCacheGroup::Start(UploadFunc uploader,
+                                     RecoverFunc on_recover) {
   LOG(INFO) << "DiskCacheGroup is starting...";
 
   for (const DiskCacheUPtr& store : stores_) {
-    const Status status = co_await store->Start(uploader);
+    const Status status = co_await store->Start(uploader, on_recover);
     if (!status.ok()) {
       co_return status;
     }

@@ -81,7 +81,7 @@ Future<Status> LocalFileSystem::ReadFile(std::string path, uint64_t offset,
     co_return Report(nread.status());
   }
   if (*nread < length) {
-    co_return Report(Status::IoError("short read"));
+    co_return Status::OutOfRange("short read");
   }
   co_return Report(Status::OK());
 }
