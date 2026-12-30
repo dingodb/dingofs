@@ -131,8 +131,8 @@ uint32_t WritePagePool::EnterMaterializer() {
   const uint32_t slot = CurrentCpuLocalCache(cache_count_);
   for (;;) {
     WaitUntilMaterializationUnblocked();
-    materializer_slots_[slot].active.fetch_add(1, std::memory_order_acq_rel);
-    if (!materialization_blocked_.load(std::memory_order_acquire)) {
+    materializer_slots_[slot].active.fetch_add(1, std::memory_order_seq_cst);
+    if (!materialization_blocked_.load(std::memory_order_seq_cst)) {
       return slot;
     }
     ExitMaterializer(slot);
@@ -141,9 +141,9 @@ uint32_t WritePagePool::EnterMaterializer() {
 
 void WritePagePool::ExitMaterializer(uint32_t slot) {
   const uint32_t old =
-      materializer_slots_[slot].active.fetch_sub(1, std::memory_order_acq_rel);
+      materializer_slots_[slot].active.fetch_sub(1, std::memory_order_seq_cst);
   CHECK_GT(old, 0);
-  if (old == 1 && materialization_blocked_.load(std::memory_order_acquire)) {
+  if (old == 1 && materialization_blocked_.load(std::memory_order_seq_cst)) {
     std::lock_guard<std::mutex> lock(materialization_wait_mutex_);
     materialization_cv_.notify_all();
   }
@@ -151,7 +151,7 @@ void WritePagePool::ExitMaterializer(uint32_t slot) {
 
 bool WritePagePool::AllMaterializersIdle() const {
   for (uint32_t slot = 0; slot < cache_count_; ++slot) {
-    if (materializer_slots_[slot].active.load(std::memory_order_acquire) != 0) {
+    if (materializer_slots_[slot].active.load(std::memory_order_seq_cst) != 0) {
       return false;
     }
   }
@@ -172,7 +172,7 @@ size_t WritePagePool::RequireBatchAfterQuiesce(char** pages, size_t count,
                                                size_t acquired) {
   std::lock_guard<std::mutex> fallback_lock(materialization_fallback_mutex_);
   std::unique_lock<std::mutex> wait_lock(materialization_wait_mutex_);
-  materialization_blocked_.store(true, std::memory_order_release);
+  materialization_blocked_.store(true, std::memory_order_seq_cst);
   materialization_cv_.wait(wait_lock,
                            [this] { return AllMaterializersIdle(); });
   wait_lock.unlock();
