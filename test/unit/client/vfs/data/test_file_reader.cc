@@ -62,6 +62,9 @@ static Attr MakeAttr(Ino ino, uint64_t length) {
   return a;
 }
 
+constexpr int64_t kPrefix = 64 << 10;
+struct RemoteFile;
+
 class FileReaderTest : public test::VFSTestBase {
  protected:
   void SetUp() override {
@@ -88,6 +91,24 @@ class FileReaderTest : public test::VFSTestBase {
   void CloseAndRelease(FileReader* r) {
     r->Close();
     r->ReleaseRef();
+  }
+
+  std::shared_ptr<RemoteFile> InstallRemoteFile(int64_t gate_offset = -1);
+  void CheckRead(FileReader* reader, char value, int64_t size,
+                 int64_t offset = 0, DataBuffer* published = nullptr);
+  template <typename Predicate>
+  static bool WaitUntil(Predicate ready) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!ready()) {
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+  }
+
+  bool WaitForPoolDrained() {
+    return WaitUntil([&] { return read_mem_pool_->OutstandingBytes() == 0; });
   }
 
   static constexpr Ino kIno = 300;
@@ -537,10 +558,12 @@ namespace {
 
 // One non-hole slice covering the whole 4 MiB file so reads consult the
 // block store instead of zero-filling holes.
-void InstallFullSlice(test::MockMetaSystem* meta) {
+void InstallFullSlice(test::MockMetaSystem* meta,
+                      std::shared_ptr<std::atomic<int>> calls = nullptr) {
   ON_CALL(*meta, ReadSlice)
-      .WillByDefault([](ContextSPtr, Ino, uint64_t, uint64_t,
-                        std::vector<Slice>* s, uint64_t& v) {
+      .WillByDefault([calls](ContextSPtr, Ino, uint64_t, uint64_t,
+                             std::vector<Slice>* s, uint64_t& v) {
+        if (calls) ++*calls;
         s->clear();
         Slice sl;
         sl.id = 1;
@@ -585,6 +608,162 @@ struct RangeGate {
 };
 
 }  // namespace
+
+constexpr int64_t kFileSize = 4 << 20;
+constexpr char kV1 = 'a';
+constexpr char kV2 = 'b';
+
+struct RemoteFile {
+  explicit RemoteFile(Attr attr) : attr_(std::move(attr)) {}
+
+  void Update(uint64_t version, char value, uint64_t length = kFileSize,
+              uint64_t mtime = 1, uint64_t ctime = 1) {
+    std::scoped_lock lock(mu_);
+    attr_.version = version;
+    attr_.mtime = mtime;
+    attr_.ctime = ctime;
+    attr_.length = length;
+    payload = value;
+  }
+
+  Attr Snapshot() {
+    std::scoped_lock lock(mu_);
+    return attr_;
+  }
+
+  RangeGate gate;
+  std::atomic<char> payload{kV1};
+  const std::shared_ptr<std::atomic<int>> slices =
+      std::make_shared<std::atomic<int>>(0);
+  std::atomic<int> ranges{0};
+  std::atomic<int> gated_calls{0};
+
+ private:
+  std::mutex mu_;
+  Attr attr_;
+};
+
+std::shared_ptr<RemoteFile> FileReaderTest::InstallRemoteFile(
+    int64_t gate_offset) {
+  auto file = std::make_shared<RemoteFile>(MakeAttr(kIno, kFileSize));
+  file->Update(1, kV1);
+  ON_CALL(*mock_meta_system_, GetAttr(_, kIno, _))
+      .WillByDefault([file](ContextSPtr, Ino, Attr* attr) {
+        *attr = file->Snapshot();
+        return Status::OK();
+      });
+  InstallFullSlice(mock_meta_system_, file->slices);
+  ON_CALL(*mock_block_store_, RangeAsync)
+      .WillByDefault(
+          [file, gate_offset](ContextSPtr, RangeReq req, StatusCallback cb) {
+            ++file->ranges;
+            const char value = file->payload.load();
+            if (req.offset == gate_offset && file->gated_calls++ == 0) {
+              file->gate.EnterAndWait();
+            }
+            std::memset(req.dst.data(), value, req.length);
+            cb(Status::OK());
+          });
+  return file;
+}
+
+static void CheckBytes(const DataBuffer& buf, char value, uint64_t size) {
+  uint64_t total = 0;
+  for (const auto& iov : buf.GatherIOVecs()) {
+    const auto* data = static_cast<const char*>(iov.iov_base);
+    EXPECT_TRUE(std::all_of(data, data + iov.iov_len,
+                            [value](char c) { return c == value; }));
+    total += iov.iov_len;
+  }
+  EXPECT_EQ(total, size);
+}
+
+void FileReaderTest::CheckRead(FileReader* reader, char value, int64_t size,
+                               int64_t offset, DataBuffer* published) {
+  DataBuffer local;
+  auto* buf = published ? published : &local;
+  uint64_t bytes = 0;
+  ASSERT_TRUE(reader->Read(ctx_, buf, size, offset, &bytes).ok());
+  ASSERT_EQ(bytes, size);
+  CheckBytes(*buf, value, size);
+}
+
+TEST_F(FileReaderTest, QueuedNewReadaheadCancelledBeforeDispatch) {
+  auto file = InstallRemoteFile();
+  auto* r = MakeOpenReader();
+  auto close = MakeScopedCleanup([&] { CloseAndRelease(r); });
+  {
+    auto first = std::make_shared<RangeGate>();
+    auto second = std::make_shared<RangeGate>();
+    std::thread foreground;
+    auto cleanup = MakeScopedCleanup([&] {
+      first->Release();
+      second->Release();
+      if (foreground.joinable()) foreground.join();
+    });
+    read_executor_->Execute([first] { first->EnterAndWait(); });
+    read_executor_->Execute([second] { second->EnterAndWait(); });
+    ASSERT_TRUE(first->WaitEntered() && second->WaitEntered());
+    foreground = std::thread([&] { CheckRead(r, kV1, kPrefix); });
+    ASSERT_TRUE(FileReaderTestPeer::WaitForRequest(r, kPrefix,
+                                                   ReadRequestState::kNew, 0));
+    const auto before = read_mem_pool_->OutstandingBytes();
+    r->Invalidate(kPrefix, INT64_MAX);
+    EXPECT_LT(read_mem_pool_->OutstandingBytes(), before);
+  }
+  r->Invalidate(0, kPrefix);
+  ASSERT_TRUE(WaitUntil([&] { return FileReaderTestPeer::RefCount(r) == 1; }));
+  ASSERT_TRUE(WaitForPoolDrained());
+  EXPECT_EQ(file->ranges.load(), 1);
+}
+
+TEST_F(FileReaderTest, IdleBusyReadaheadInvalidationDoesNotRetry) {
+  auto file = InstallRemoteFile(kPrefix);
+  auto* r = MakeOpenReader();
+  auto cleanup = MakeScopedCleanup([&] {
+    file->gate.Release();
+    CloseAndRelease(r);
+  });
+  CheckRead(r, kV1, kPrefix);
+  ASSERT_TRUE(file->gate.WaitEntered());
+  const int ranges = file->ranges.load();
+  file->payload = kV2;
+  r->Invalidate(kPrefix, INT64_MAX);
+  ASSERT_TRUE(FileReaderTestPeer::WaitForRequest(
+      r, kPrefix, ReadRequestState::kRefresh, 0));
+  file->gate.Release();
+  ASSERT_TRUE(WaitUntil([&] { return FileReaderTestPeer::RefCount(r) == 1; }));
+  EXPECT_EQ(file->ranges.load(), ranges);
+  CheckRead(r, kV2, kFileSize - kPrefix, kPrefix);
+  const int after = file->ranges.load();
+  CheckRead(r, kV1, kPrefix, 0);
+  EXPECT_EQ(file->ranges.load(), after);
+}
+
+TEST_F(FileReaderTest, InvalidatePreservesPublishedZeroCopyBuffer) {
+  auto file = InstallRemoteFile(4096);
+  auto* r = MakeOpenReader();
+  DataBuffer published;
+  CheckRead(r, kV1, 4096, 8192, &published);
+  std::thread spanning([&] {
+    DataBuffer buf;
+    uint64_t bytes = 0;
+    EXPECT_TRUE(r->Read(ctx_, &buf, 8192, 4096, &bytes).ok());
+    EXPECT_EQ(bytes, 8192u);
+  });
+  auto cleanup = MakeScopedCleanup([&] {
+    file->gate.Release();
+    spanning.join();
+    CloseAndRelease(r);
+  });
+  ASSERT_TRUE(file->gate.WaitEntered());
+  ASSERT_TRUE(
+      FileReaderTestPeer::WaitForRequest(r, 8192, ReadRequestState::kReady, 1));
+  file->Update(1, kV2);
+  r->Invalidate(8192, 4096);
+  CheckRead(r, kV2, 4096, 8192);
+  CheckBytes(published, kV1, 4096);
+}
 
 TEST_F(FileReaderTest, RegistryInvalidatesAllFhsWithoutCrossingInodes) {
   InstallFullSlice(mock_meta_system_);

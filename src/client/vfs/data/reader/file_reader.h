@@ -79,6 +79,9 @@ class FileReader {
     reader->ReleaseRef();
   }
 
+  // Requires exclusive access to the request slot.
+  void AllocateRequestSlot(const ReadRequestSptr& req);
+
   Status GetAttr(ContextSPtr ctx, Attr* attr);
 
   void CheckPrefetch(ContextSPtr ctx, const Attr& attr,
