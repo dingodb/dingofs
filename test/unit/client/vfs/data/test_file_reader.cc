@@ -96,6 +96,13 @@ class FileReaderTest : public test::VFSTestBase {
   std::shared_ptr<RemoteFile> InstallRemoteFile(int64_t gate_offset = -1);
   void CheckRead(FileReader* reader, char value, int64_t size,
                  int64_t offset = 0, DataBuffer* published = nullptr);
+  void CheckDelayedGetAttr(bool truncate);
+  void CheckEof(FileReader* r, int64_t offset) {
+    DataBuffer buf;
+    uint64_t bytes = 1;
+    ASSERT_TRUE(r->Read(ctx_, &buf, kPrefix, offset, &bytes).ok());
+    EXPECT_EQ(bytes, 0u);
+  }
   template <typename Predicate>
   static bool WaitUntil(Predicate ready) {
     const auto deadline =
@@ -688,33 +695,60 @@ void FileReaderTest::CheckRead(FileReader* reader, char value, int64_t size,
   CheckBytes(*buf, value, size);
 }
 
-TEST_F(FileReaderTest, QueuedNewReadaheadCancelledBeforeDispatch) {
+TEST_F(FileReaderTest, OverwriteInvalidatesReadyReadahead) {
   auto file = InstallRemoteFile();
   auto* r = MakeOpenReader();
-  auto close = MakeScopedCleanup([&] { CloseAndRelease(r); });
-  {
-    auto first = std::make_shared<RangeGate>();
-    auto second = std::make_shared<RangeGate>();
-    std::thread foreground;
-    auto cleanup = MakeScopedCleanup([&] {
-      first->Release();
-      second->Release();
-      if (foreground.joinable()) foreground.join();
-    });
-    read_executor_->Execute([first] { first->EnterAndWait(); });
-    read_executor_->Execute([second] { second->EnterAndWait(); });
-    ASSERT_TRUE(first->WaitEntered() && second->WaitEntered());
-    foreground = std::thread([&] { CheckRead(r, kV1, kPrefix); });
-    ASSERT_TRUE(FileReaderTestPeer::WaitForRequest(r, kPrefix,
-                                                   ReadRequestState::kNew, 0));
-    const auto before = read_mem_pool_->OutstandingBytes();
-    r->Invalidate(kPrefix, INT64_MAX);
-    EXPECT_LT(read_mem_pool_->OutstandingBytes(), before);
+  auto cleanup = MakeScopedCleanup([&] { CloseAndRelease(r); });
+  CheckRead(r, kV1, kPrefix);
+  ASSERT_TRUE(FileReaderTestPeer::WaitForRequest(r, kPrefix,
+                                                 ReadRequestState::kReady, 0));
+  const int ranges = file->ranges;
+  const int slices = file->slices->load();
+  CheckRead(r, kV1, kFileSize);
+  EXPECT_EQ(file->ranges.load(), ranges);
+  EXPECT_EQ(file->slices->load(), slices);
+  file->Update(2, kV2, kFileSize, 2, 2);
+  CheckRead(r, kV2, kFileSize);
+  EXPECT_GT(file->ranges.load(), ranges);
+  EXPECT_GT(file->slices->load(), slices);
+}
+
+TEST_F(FileReaderTest, QueuedNewReadaheadCancelledBeforeDispatch) {
+  for (bool detach : {false, true}) {
+    auto file = InstallRemoteFile();
+    auto* r = MakeOpenReader();
+    auto close = MakeScopedCleanup([&] { CloseAndRelease(r); });
+    {
+      auto first = std::make_shared<RangeGate>();
+      auto second = std::make_shared<RangeGate>();
+      std::thread foreground;
+      auto cleanup = MakeScopedCleanup([&] {
+        first->Release();
+        second->Release();
+        if (foreground.joinable()) foreground.join();
+      });
+      read_executor_->Execute([first] { first->EnterAndWait(); });
+      read_executor_->Execute([second] { second->EnterAndWait(); });
+      ASSERT_TRUE(first->WaitEntered() && second->WaitEntered());
+      foreground = std::thread([&] { CheckRead(r, kV1, kPrefix); });
+      ASSERT_TRUE(FileReaderTestPeer::WaitForRequest(
+          r, kPrefix, ReadRequestState::kNew, 0));
+      const auto before = read_mem_pool_->OutstandingBytes();
+      if (detach) {
+        file->Update(2, kV2, 0);
+        CheckEof(r, 0);
+        file->payload = kV1;  // The queued foreground fetch still owns V1.
+      } else {
+        r->Invalidate(kPrefix, INT64_MAX);
+      }
+      EXPECT_LT(read_mem_pool_->OutstandingBytes(), before);
+    }
+    r->Invalidate(0, kPrefix);
+    ASSERT_TRUE(
+        WaitUntil([&] { return FileReaderTestPeer::RefCount(r) == 1; }));
+    ASSERT_TRUE(WaitForPoolDrained());
+    EXPECT_EQ(file->ranges.load(), 1);
   }
-  r->Invalidate(0, kPrefix);
-  ASSERT_TRUE(WaitUntil([&] { return FileReaderTestPeer::RefCount(r) == 1; }));
-  ASSERT_TRUE(WaitForPoolDrained());
-  EXPECT_EQ(file->ranges.load(), 1);
 }
 
 TEST_F(FileReaderTest, IdleBusyReadaheadInvalidationDoesNotRetry) {
@@ -740,29 +774,149 @@ TEST_F(FileReaderTest, IdleBusyReadaheadInvalidationDoesNotRetry) {
   EXPECT_EQ(file->ranges.load(), after);
 }
 
-TEST_F(FileReaderTest, InvalidatePreservesPublishedZeroCopyBuffer) {
-  auto file = InstallRemoteFile(4096);
+TEST_F(FileReaderTest, SameVersionShrinkDetachesCacheAndReturnsEof) {
+  auto file = InstallRemoteFile();
   auto* r = MakeOpenReader();
-  DataBuffer published;
-  CheckRead(r, kV1, 4096, 8192, &published);
-  std::thread spanning([&] {
-    DataBuffer buf;
-    uint64_t bytes = 0;
-    EXPECT_TRUE(r->Read(ctx_, &buf, 8192, 4096, &bytes).ok());
-    EXPECT_EQ(bytes, 8192u);
-  });
+  auto cleanup = MakeScopedCleanup([&] { CloseAndRelease(r); });
+  CheckRead(r, kV1, kFileSize);
+  const int ranges = file->ranges.load();
+  file->Update(1, kV2, kPrefix);
+  CheckEof(r, kPrefix);
+  EXPECT_EQ(file->ranges.load(), ranges);
+  CheckRead(r, kV2, kPrefix, 0);
+}
+
+TEST_F(FileReaderTest, OverwriteDetachesBusyReadaheadAndServesV2Immediately) {
+  auto file = InstallRemoteFile(kPrefix);
+  auto* r = MakeOpenReader();
+  std::future<void> fresh;
   auto cleanup = MakeScopedCleanup([&] {
     file->gate.Release();
-    spanning.join();
+    if (fresh.valid()) fresh.get();
+    CloseAndRelease(r);
+  });
+  CheckRead(r, kV1, kPrefix);
+  ASSERT_TRUE(file->gate.WaitEntered());
+  file->Update(2, kV2);
+  fresh = std::async(std::launch::async, [&] { CheckRead(r, kV2, kFileSize); });
+  ASSERT_EQ(fresh.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  fresh.get();
+  const int ranges = file->ranges;
+  file->gate.Release();
+  // Wait for the detached callback without disturbing the V2 cache.
+  ASSERT_TRUE(WaitUntil([&] { return FileReaderTestPeer::RefCount(r) == 1; }));
+  CheckRead(r, kV2, kFileSize);
+  EXPECT_EQ(file->ranges.load(), ranges);
+}
+
+TEST_F(FileReaderTest, OverwritePreservesPublishedZeroCopyBuffer) {
+  for (bool local : {false, true}) {
+    auto file = InstallRemoteFile(4096);
+    auto* r = MakeOpenReader();
+    DataBuffer published;
+    CheckRead(r, kV1, 4096, 8192, &published);
+    std::thread spanning([&] {
+      DataBuffer buf;
+      uint64_t bytes = 0;
+      EXPECT_TRUE(r->Read(ctx_, &buf, 8192, 4096, &bytes).ok());
+      EXPECT_EQ(bytes, 8192u);
+    });
+    auto cleanup = MakeScopedCleanup([&] {
+      file->gate.Release();
+      spanning.join();
+      CloseAndRelease(r);
+    });
+    ASSERT_TRUE(file->gate.WaitEntered());
+    ASSERT_TRUE(FileReaderTestPeer::WaitForRequest(
+        r, 8192, ReadRequestState::kReady, 1));
+    file->Update(local ? 1 : 2, kV2);
+    if (local) r->Invalidate(8192, 4096);
+    CheckRead(r, kV2, 4096, 8192);
+    CheckBytes(published, kV1, 4096);
+  }
+}
+
+TEST_F(FileReaderTest, TruncateToZeroEofReadDetachesCache) {
+  auto file = InstallRemoteFile();
+  auto* r = MakeOpenReader();
+  auto cleanup = MakeScopedCleanup([&] { CloseAndRelease(r); });
+  CheckRead(r, kV1, kFileSize);
+  ASSERT_GT(read_mem_pool_->OutstandingBytes(), 0);
+  file->Update(2, kV2, 0);
+  CheckEof(r, 0);
+  ASSERT_TRUE(WaitForPoolDrained());
+  file->Update(3, kV2);
+  CheckRead(r, kV2, kFileSize);
+}
+
+void FileReaderTest::CheckDelayedGetAttr(bool truncate) {
+  auto file = InstallRemoteFile();
+  auto* r = MakeOpenReader();
+  EXPECT_CALL(*mock_meta_system_, GetAttr(_, kIno, _))
+      .WillOnce([file](ContextSPtr, Ino, Attr* attr) {
+        *attr = file->Snapshot();
+        file->gate.EnterAndWait();
+        return Status::OK();
+      })
+      .RetiresOnSaturation();
+  auto read = [&] {
+    DataBuffer buf;
+    uint64_t bytes = 1;
+    EXPECT_TRUE(r->Read(ctx_, &buf, 4096, 4096, &bytes).ok());
+    EXPECT_EQ(bytes, truncate ? 0u : 4096u);
+    CheckBytes(buf, kV2, truncate ? 0 : 4096);
+  };
+  std::thread delayed(read);
+  auto cleanup = MakeScopedCleanup([&] {
+    file->gate.Release();
+    if (delayed.joinable()) delayed.join();
     CloseAndRelease(r);
   });
   ASSERT_TRUE(file->gate.WaitEntered());
-  ASSERT_TRUE(
-      FileReaderTestPeer::WaitForRequest(r, 8192, ReadRequestState::kReady, 1));
-  file->Update(1, kV2);
-  r->Invalidate(8192, 4096);
-  CheckRead(r, kV2, 4096, 8192);
-  CheckBytes(published, kV1, 4096);
+  file->Update(2, kV2, truncate ? 0 : kFileSize);
+  read();
+  file->gate.Release();
+  delayed.join();
+  read();
+  EXPECT_EQ(file->ranges.load(), truncate ? 0 : 1);
+}
+
+TEST_F(FileReaderTest, DelayedGetAttrAfterTruncateReturnsEof) {
+  CheckDelayedGetAttr(true);
+}
+
+TEST_F(FileReaderTest, DelayedGetAttrCannotRollBackCachedOverwrite) {
+  CheckDelayedGetAttr(false);
+}
+
+TEST_F(FileReaderTest, VersionChangeDetachesCacheEvenWithUnchangedMtime) {
+  auto file = InstallRemoteFile();
+  auto* r = MakeOpenReader();
+  auto cleanup = MakeScopedCleanup([&] { CloseAndRelease(r); });
+  CheckRead(r, kV1, 4096, 4096);
+  file->Update(2, kV2, kFileSize, 1, 2);
+  CheckRead(r, kV2, 4096, 4096);
+  file->Update(3, kV1, kFileSize, 1, 2);
+  CheckRead(r, kV1, 4096, 4096);
+}
+
+TEST_F(FileReaderTest, DisjointForegroundReadDoesNotStarveOnAttrUpdates) {
+  auto file = InstallRemoteFile(4096);
+  auto* r = MakeOpenReader();
+  std::thread foreground([&] { CheckRead(r, kV1, 4096, 4096); });
+  auto cleanup = MakeScopedCleanup([&] {
+    file->gate.Release();
+    if (foreground.joinable()) foreground.join();
+    CloseAndRelease(r);
+  });
+  ASSERT_TRUE(file->gate.WaitEntered());
+  for (int version = 2; version <= 8; ++version) {
+    file->Update(version, kV2);
+    CheckRead(r, kV2, 4096, 16384);
+  }
+  file->gate.Release();
+  foreground.join();
+  EXPECT_EQ(file->gated_calls.load(), 1);
 }
 
 TEST_F(FileReaderTest, RegistryInvalidatesAllFhsWithoutCrossingInodes) {

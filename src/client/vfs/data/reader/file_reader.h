@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include "client/vfs/data/reader/read_request.h"
 #include "client/vfs/data/reader/readahead_policy.h"
@@ -79,6 +80,22 @@ class FileReader {
     reader->ReleaseRef();
   }
 
+  struct AttrBaseline {
+    uint64_t version{0};
+    uint64_t mtime{0};
+    uint64_t ctime{0};
+    uint64_t length{0};
+
+    bool operator==(const AttrBaseline& other) const {
+      return version == other.version && mtime == other.mtime &&
+             ctime == other.ctime && length == other.length;
+    }
+  };
+
+  // Caller must hold mutex_.
+  void ReconcileAttrLocked(Attr* attr);
+  // Caller must hold mutex_.
+  void DetachAllRequestsLocked();
   // Requires exclusive access to the request slot.
   void AllocateRequestSlot(const ReadRequestSptr& req);
 
@@ -136,8 +153,8 @@ class FileReader {
 
   std::atomic<int64_t> refs_{0};
 
-  // Guards the two warmup watermarks below: CheckPrefetch runs before Read
-  // takes mutex_, and check-plus-advance must be atomic across readers.
+  // Guards the two warmup watermarks below: CheckPrefetch runs outside
+  // mutex_, and check-plus-advance must be atomic across readers.
   std::mutex intime_warmup_mutex_;
   uint64_t last_intime_warmup_mtime_{0};
   uint64_t last_intime_warmup_trigger_{0};
@@ -145,6 +162,8 @@ class FileReader {
   std::atomic<bool> closing_{false};
 
   std::mutex mutex_;
+  // Attribute baseline for requests_, guarded by mutex_.
+  std::optional<AttrBaseline> attr_baseline_;
   int64_t last_cleanup_sec_{0};
   std::unique_ptr<ReadaheadPoclicy> policy_;
   // TODO : use dec/inc refs

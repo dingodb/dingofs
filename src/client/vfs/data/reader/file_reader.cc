@@ -256,6 +256,43 @@ void FileReader::ShrinkIfOpen() {
   ShrinkMem();
 }
 
+void FileReader::ReconcileAttrLocked(Attr* attr) {
+  const AttrBaseline current{.version = attr->version,
+                             .mtime = attr->mtime,
+                             .ctime = attr->ctime,
+                             .length = attr->length};
+  if (!attr_baseline_) {
+    attr_baseline_ = current;
+    return;
+  }
+
+  // A delayed GetAttr must not roll back the baseline or read past a truncate.
+  if (current.version < attr_baseline_->version) {
+    attr->length = attr_baseline_->length;
+    attr->mtime = attr_baseline_->mtime;
+    return;
+  }
+  if (current == *attr_baseline_) return;
+
+  VLOG(4) << fmt::format(
+      "{} detaching reads (ver, mtime, ctime, len) "
+      "({}, {}, {}, {}) -> ({}, {}, {}, {})",
+      uuid_, attr_baseline_->version, attr_baseline_->mtime,
+      attr_baseline_->ctime, attr_baseline_->length, current.version,
+      current.mtime, current.ctime, current.length);
+  attr_baseline_ = current;
+  DetachAllRequestsLocked();
+}
+
+void FileReader::DetachAllRequestsLocked() {
+  // Active readers and callbacks own their generation until completion.
+  for (const auto& [id, req] : requests_) {
+    std::scoped_lock lock(req->mutex);
+    InvalidateIdleRequestLocked(req, TransitionReason::kInvalidate);
+  }
+  requests_.clear();
+}
+
 void FileReader::Invalidate(int64_t offset, int64_t size) {
   if (offset < 0 || size <= 0) return;
   size = std::min(size, std::numeric_limits<int64_t>::max() - offset);
@@ -874,23 +911,27 @@ Status FileReader::Read(ContextSPtr ctx, DataBuffer* data_buffer, int64_t size,
   auto span = vfs_hub_->GetTraceManager()->StartChildSpan("FileReader::Read",
                                                           ctx->GetTraceSpan());
 
+  CHECK_GE(size, 0);
+  CHECK_GE(offset, 0);
   Attr attr;
   DINGOFS_RETURN_NOT_OK(GetAttr(SpanScope::GetContext(span, ctx), &attr));
 
-  if (offset >= attr.length || size == 0) {
+  if (size == 0) {
     *out_rsize = 0;
     return Status::OK();
   }
 
-  FileRange frange{.offset = offset, .len = size};
-
-  if (frange.End() > attr.length) {
-    frange.len = attr.length - frange.offset;
+  if (static_cast<uint64_t>(offset) >= attr.length) {
+    // Reconcile before early EOF so truncate(0) releases stale buffers now.
+    std::scoped_lock lock(mutex_);
+    ReconcileAttrLocked(&attr);
+    if (static_cast<uint64_t>(offset) >= attr.length) {
+      *out_rsize = 0;
+      return Status::OK();
+    }
   }
 
-  VLOG(6) << fmt::format("{} FileReader::Read frange: {} ", uuid_,
-                         frange.ToString());
-
+  FileRange frange{.offset = offset, .len = size};
   CheckPrefetch(SpanScope::GetContext(span, ctx), attr, frange);
 
   // Foreground backpressure: above the backpressure watermark, wait a bounded
@@ -923,9 +964,22 @@ Status FileReader::Read(ContextSPtr ctx, DataBuffer* data_buffer, int64_t size,
 
   std::vector<PartialReadRequest> reqs;
   {
-    auto release_span = vfs_hub_->GetTraceManager()->StartChildSpan(
+    auto preprocess_span = vfs_hub_->GetTraceManager()->StartChildSpan(
         "FileReader::Read::PreProcess", span);
     std::unique_lock<std::mutex> lock(mutex_);
+
+    ReconcileAttrLocked(&attr);
+    if (static_cast<uint64_t>(offset) >= attr.length) {
+      *out_rsize = 0;
+      return Status::OK();
+    }
+    if (static_cast<uint64_t>(size) >
+        attr.length - static_cast<uint64_t>(offset)) {
+      frange.len =
+          static_cast<int64_t>(attr.length - static_cast<uint64_t>(offset));
+    }
+    VLOG(6) << fmt::format("{} FileReader::Read frange: {} ", uuid_,
+                           frange.ToString());
 
     const int64_t now_sec = butil::monotonic_time_s();
     if (requests_.size() > kMaxReadRequests || now_sec != last_cleanup_sec_) {
