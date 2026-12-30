@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <mutex>
 
@@ -80,6 +81,22 @@ namespace {
 bool CanDeleteRequest(const ReadRequestSptr& req) {
   std::unique_lock<std::mutex> req_lock(req->mutex);
   return req->readers == 0 && req->state == ReadRequestState::kInvalid;
+}
+
+// With req->mutex held, a queued task cannot acquire dst before observing
+// kInvalid. Release its pool slot even if the executor still owns req.
+bool InvalidateIdleRequestLocked(const ReadRequestSptr& req,
+                                 TransitionReason reason) {
+  if (req->readers != 0 || (req->state != ReadRequestState::kNew &&
+                            req->state != ReadRequestState::kReady)) {
+    return false;
+  }
+  if (req->state == ReadRequestState::kNew) {
+    req->dst = ReadBufView{};
+    req->buffer = IOBuffer();
+  }
+  req->ToStateUnLock(ReadRequestState::kInvalid, reason);
+  return true;
 }
 
 };  // namespace
@@ -239,7 +256,47 @@ void FileReader::ShrinkIfOpen() {
   ShrinkMem();
 }
 
+void FileReader::ReconcileAttrLocked(Attr* attr) {
+  const AttrBaseline current{.version = attr->version,
+                             .mtime = attr->mtime,
+                             .ctime = attr->ctime,
+                             .length = attr->length};
+  if (!attr_baseline_) {
+    attr_baseline_ = current;
+    return;
+  }
+
+  // A delayed GetAttr must not roll back the baseline or read past a truncate.
+  if (current.version < attr_baseline_->version) {
+    attr->length = attr_baseline_->length;
+    attr->mtime = attr_baseline_->mtime;
+    return;
+  }
+  if (current == *attr_baseline_) return;
+
+  VLOG(4) << fmt::format(
+      "{} detaching reads (ver, mtime, ctime, len) "
+      "({}, {}, {}, {}) -> ({}, {}, {}, {})",
+      uuid_, attr_baseline_->version, attr_baseline_->mtime,
+      attr_baseline_->ctime, attr_baseline_->length, current.version,
+      current.mtime, current.ctime, current.length);
+  attr_baseline_ = current;
+  DetachAllRequestsLocked();
+}
+
+void FileReader::DetachAllRequestsLocked() {
+  // Active readers and callbacks own their generation until completion.
+  for (const auto& [id, req] : requests_) {
+    std::scoped_lock lock(req->mutex);
+    InvalidateIdleRequestLocked(req, TransitionReason::kInvalidate);
+  }
+  requests_.clear();
+}
+
 void FileReader::Invalidate(int64_t offset, int64_t size) {
+  if (offset < 0 || size <= 0) return;
+  size = std::min(size, std::numeric_limits<int64_t>::max() - offset);
+
   VLOG(9) << fmt::format("{} Invalidate for range [{}-{}))", uuid_, offset,
                          offset + size);
   std::vector<ReadRequestSptr> to_delete;
@@ -261,16 +318,15 @@ void FileReader::Invalidate(int64_t offset, int64_t size) {
       if (req->state == ReadRequestState::kBusy) {
         req->ToStateUnLock(ReadRequestState::kRefresh,
                            TransitionReason::kInvalidate);
+      } else if (InvalidateIdleRequestLocked(req,
+                                             TransitionReason::kInvalidate)) {
+        to_delete.push_back(req);
       } else if (req->state == ReadRequestState::kReady) {
-        if (req->readers > 0) {
-          req->ToStateUnLock(ReadRequestState::kNew,
-                             TransitionReason::kInvalidate);
-          RunReadRequest(req);
-        } else {
-          req->ToStateUnLock(ReadRequestState::kInvalid,
-                             TransitionReason::kInvalidate);
-          to_delete.push_back(req);
-        }
+        // Published zero-copy slices may still reference the old slot.
+        AllocateRequestSlot(req);
+        req->ToStateUnLock(ReadRequestState::kNew,
+                           TransitionReason::kInvalidate);
+        RunReadRequest(req);
       }
     }
   }  // end for
@@ -325,26 +381,22 @@ ReadRequestSptr FileReader::NewReadRequest(int64_t s, int64_t e) {
   VLOG(9) << fmt::format("{} NewReadRequest req: {}", uuid_,
                          new_req->ToString());
 
-  // Allocate one contiguous pool slot for the whole request; lower layers fill
-  // it in place (dst base + offset). buffer holds it via AppendUserData;
-  // the slot returns to the pool when buffer's IOBuf block refcount hits zero.
-  {
-    size_t len = static_cast<size_t>(new_req->req.frange.len);
-    ReadMemPool* pool = vfs_hub_->GetReadMemPool();
-    ReadBuf rb = pool->Allocate(len);
-    if (rb) {
-      new_req->dst = ReadBufView{rb.data(), 0, len};
-      new_req->buffer.AppendUserData(rb.Disown(), len, pool->Deleter());
-    } else {
-      // exhausted even after the pool's internal reclaim; leave dst empty
-      // and let DoReadRequst fail the request with ENOMEM (Step 3 may upgrade
-      // this to a bounded cv-wait). Pool-only: never malloc-fallback.
-      LOG(ERROR) << fmt::format("{} read mempool exhausted, len={}", uuid_,
-                                len);
-    }
-  }
-
+  AllocateRequestSlot(new_req);
   return new_req;
+}
+
+void FileReader::AllocateRequestSlot(const ReadRequestSptr& req) {
+  req->dst = ReadBufView{};
+  req->buffer = IOBuffer();
+  const size_t len = static_cast<size_t>(req->req.frange.len);
+  ReadMemPool* pool = vfs_hub_->GetReadMemPool();
+  ReadBuf rb = pool->Allocate(len);
+  if (rb) {
+    req->dst = ReadBufView{rb.data(), 0, len};
+    req->buffer.AppendUserData(rb.Disown(), len, pool->Deleter());
+  } else {
+    LOG(ERROR) << fmt::format("{} read mempool exhausted, len={}", uuid_, len);
+  }
 }
 
 // NOTE: caller holds req lock. Schedule cleanup outside the completion callback
@@ -397,8 +449,13 @@ void FileReader::OnReadRequestComplete(ReadRequestSptr req, Status s) {
         req->state == ReadRequestState::kRefresh);
 
   if (req->state == ReadRequestState::kRefresh) {
-    // if state is kRefresh, continue read even previous read failed
-    req->ToStateUnLock(ReadRequestState::kNew, TransitionReason::kReadDone);
+    if (req->readers == 0 || closing_.load(std::memory_order_acquire)) {
+      req->ToStateUnLock(ReadRequestState::kInvalid,
+                         TransitionReason::kReadDone);
+    } else {
+      if (req->dst.base == nullptr) AllocateRequestSlot(req);
+      req->ToStateUnLock(ReadRequestState::kNew, TransitionReason::kReadDone);
+    }
     req->status = Status::OK();
   } else {
     req->status = s;
@@ -446,19 +503,22 @@ void FileReader::OnReadRequestComplete(ReadRequestSptr req, Status s) {
 }
 
 void FileReader::DoReadRequst(ReadRequestSptr req) {
+  ReadBufView dst;
   {
     std::unique_lock<std::mutex> req_lock(req->mutex);
     VLOG(9) << fmt::format("{} DoReadRequst start req: {}", uuid_,
                            req->ToStringUnlock());
+    if (req->state == ReadRequestState::kInvalid) return;
     CHECK(req->state == ReadRequestState::kNew);
     req->ToStateUnLock(ReadRequestState::kBusy, TransitionReason::kReading);
+    dst = req->dst;
   }
 
   // Pool slot allocation failed in NewReadRequest -> fail this request without
   // reading. ENOMEM (not ENOSPC): the fs isn't full, we transiently lack a read
   // buffer. Pool-only, never malloc-fallback. (Step 3 may upgrade this to a
   // bounded wait + EAGAIN.)
-  if (req->dst.base == nullptr) {
+  if (dst.base == nullptr) {
     OnReadRequestComplete(req, Status::OutOfMemory("read mempool exhausted"));
     return;
   }
@@ -472,7 +532,6 @@ void FileReader::DoReadRequst(ReadRequestSptr req) {
   // so it can die as soon as ReadAsync returns.
   boost::intrusive_ptr<FileReader> self(this);
   ChunkReader reader(vfs_hub_, fh_, req->req);
-  const ReadBufView dst = req->dst;
   ContextSPtr span_ctx = SpanScope::GetContext(span);
 
   reader.ReadAsync(std::move(span_ctx), dst,
@@ -820,7 +879,7 @@ void FileReader::CheckPrefetch(ContextSPtr ctx, const Attr& attr,
     // the threshold and double-submit. An mtime regression (clock fix,
     // cross-node drift, truncate-recreate) means changed content, so it
     // triggers explicitly instead of via unsigned-subtraction wraparound.
-    std::lock_guard<std::mutex> lk(intime_warmup_mutex_);
+    std::scoped_lock lk(intime_warmup_mutex_);
     if ((time_now - last_intime_warmup_trigger_) >
             FLAGS_vfs_warmup_trigger_restart_interval_secs ||
         attr.mtime < last_intime_warmup_mtime_ ||
@@ -852,23 +911,27 @@ Status FileReader::Read(ContextSPtr ctx, DataBuffer* data_buffer, int64_t size,
   auto span = vfs_hub_->GetTraceManager()->StartChildSpan("FileReader::Read",
                                                           ctx->GetTraceSpan());
 
+  CHECK_GE(size, 0);
+  CHECK_GE(offset, 0);
   Attr attr;
   DINGOFS_RETURN_NOT_OK(GetAttr(SpanScope::GetContext(span, ctx), &attr));
 
-  if (offset >= attr.length || size == 0) {
+  if (size == 0) {
     *out_rsize = 0;
     return Status::OK();
   }
 
-  FileRange frange{.offset = offset, .len = size};
-
-  if (frange.End() > attr.length) {
-    frange.len = attr.length - frange.offset;
+  if (static_cast<uint64_t>(offset) >= attr.length) {
+    // Reconcile before early EOF so truncate(0) releases stale buffers now.
+    std::scoped_lock lock(mutex_);
+    ReconcileAttrLocked(&attr);
+    if (static_cast<uint64_t>(offset) >= attr.length) {
+      *out_rsize = 0;
+      return Status::OK();
+    }
   }
 
-  VLOG(6) << fmt::format("{} FileReader::Read frange: {} ", uuid_,
-                         frange.ToString());
-
+  FileRange frange{.offset = offset, .len = size};
   CheckPrefetch(SpanScope::GetContext(span, ctx), attr, frange);
 
   // Foreground backpressure: above the backpressure watermark, wait a bounded
@@ -901,9 +964,22 @@ Status FileReader::Read(ContextSPtr ctx, DataBuffer* data_buffer, int64_t size,
 
   std::vector<PartialReadRequest> reqs;
   {
-    auto release_span = vfs_hub_->GetTraceManager()->StartChildSpan(
+    auto preprocess_span = vfs_hub_->GetTraceManager()->StartChildSpan(
         "FileReader::Read::PreProcess", span);
     std::unique_lock<std::mutex> lock(mutex_);
+
+    ReconcileAttrLocked(&attr);
+    if (static_cast<uint64_t>(offset) >= attr.length) {
+      *out_rsize = 0;
+      return Status::OK();
+    }
+    if (static_cast<uint64_t>(size) >
+        attr.length - static_cast<uint64_t>(offset)) {
+      frange.len =
+          static_cast<int64_t>(attr.length - static_cast<uint64_t>(offset));
+    }
+    VLOG(6) << fmt::format("{} FileReader::Read frange: {} ", uuid_,
+                           frange.ToString());
 
     const int64_t now_sec = butil::monotonic_time_s();
     if (requests_.size() > kMaxReadRequests || now_sec != last_cleanup_sec_) {
