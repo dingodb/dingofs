@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "client/vfs/metasystem/mds/helper.h"
@@ -333,7 +334,7 @@ class ChunkSet {
   void Put(const ChunkEntry& chunk, const char* reason);
   void Put(const std::vector<ChunkEntry>& chunks, const char* reason);
 
-  void InvalidateReadCache();
+  void InvalidateReadCache(bool skip_if_uncommitted = false);
 
   size_t GetChunkSize() const;
 
@@ -428,17 +429,10 @@ class ReadChunkCache {
   struct Key {
     Ino ino{0};
     uint32_t chunk_index{0};
-  };
 
-  struct KeyHash {
-    size_t operator()(const Key& key) const {
-      return absl::HashOf(key.ino, key.chunk_index);
-    }
-  };
-
-  struct KeyEqual {
-    bool operator()(const Key& lhs, const Key& rhs) const {
-      return lhs.ino == rhs.ino && lhs.chunk_index == rhs.chunk_index;
+    bool operator<(const Key& other) const {
+      return ino != other.ino ? ino < other.ino
+                              : chunk_index < other.chunk_index;
     }
   };
 
@@ -449,7 +443,8 @@ class ReadChunkCache {
     Value(const ChunkEntry& c) : chunk(c), last_fresh_s(utils::Timestamp()) {}
   };
 
-  using Map = absl::flat_hash_map<Key, Value, KeyHash, KeyEqual>;
+  using Map = absl::btree_map<Key, Value>;
+  alignas(64) std::atomic<size_t> entry_count_{0};
 
   constexpr static size_t kShardNum = 64;
   utils::Shards<Map, kShardNum> shard_map_;

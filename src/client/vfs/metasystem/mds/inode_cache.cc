@@ -31,22 +31,36 @@ namespace client {
 namespace vfs {
 namespace meta {
 
-bool Inode::PutIf(const AttrEntry& attr) {
+Inode::MetaSnapshot Inode::Snapshot() const {
+  utils::ReadLockGuard lk(lock_);
+  return {version_, mtime_, ctime_, length_};
+}
+
+Inode::PutResult Inode::PutIf(const AttrEntry& attr) {
   utils::WriteLockGuard lk(lock_);
 
   LOG_DEBUG << fmt::format(
       "[meta.icache.{}] update attr,this({}) version({}->{}).", ino_,
       (void*)this, version_, attr.version());
 
+  const MetaSnapshot prev{version_, mtime_, ctime_, length_};
   UpdateLastAccessTime();
   // attr comes from mds, reset freshness even if version is unchanged
   UpdateLastRefreshTime();
 
   if (attr.version() <= version_) {
-    return false;
+    return {false, false, prev};
   }
 
-  // clone new attr
+  // Only non-truncating Open / CopyFileRange(src) advance version and atime
+  // without changing file content. Treat any other version bump (including a
+  // same-length overwrite whose mtime/ctime was clamped by clock skew) as a
+  // content change so chunk caches are conservatively invalidated.
+  const bool atime_only = attr.atime() != atime_ && attr.length() == length_ &&
+                          attr.mtime() == mtime_ && attr.ctime() == ctime_ &&
+                          !(attr.nlink() == 0 && nlink_ != 0);
+  const bool content_changed = !atime_only;
+
   length_ = attr.length();
   ctime_ = attr.ctime();
   mtime_ = attr.mtime();
@@ -69,7 +83,7 @@ bool Inode::PutIf(const AttrEntry& attr) {
 
   version_ = attr.version();
 
-  return true;
+  return {true, content_changed, prev};
 }
 
 Attr Inode::ToAttr() const {
@@ -149,30 +163,72 @@ bool Inode::IsAttrFresh() const {
          utils::Timestamp();
 }
 
-InodeSPtr InodeCache::Put(Ino ino, const AttrEntry& attr) {
-  // fast path
+void InodeCache::SetOnInodeChange(OnInodeChangeCallback cb) {
+  struct AllStripesGuard {
+    explicit AllStripesGuard(decltype(callback_locks_)& stripes)
+        : stripes_(stripes) {
+      for (auto& stripe : stripes_) stripe.lock.WRLock();
+    }
+    AllStripesGuard(const AllStripesGuard&) = delete;
+    AllStripesGuard& operator=(const AllStripesGuard&) = delete;
+    ~AllStripesGuard() {
+      for (auto it = stripes_.rbegin(); it != stripes_.rend(); ++it)
+        it->lock.Unlock();
+    }
+    decltype(callback_locks_)& stripes_;
+  } guard(callback_locks_);
+  on_inode_change_ = std::move(cb);
+}
+
+void InodeCache::ClearOnInodeChange() { SetOnInodeChange({}); }
+
+void InodeCache::NotifyInodeChange(Ino ino) const {
+  // Keep the lock through invocation so Clear waits for in-flight callbacks.
+  utils::ReadLockGuard lk(callback_locks_[ino % kCallbackLockStripes].lock);
+  if (on_inode_change_) on_inode_change_(ino);
+}
+
+InodeSPtr InodeCache::Put(Ino ino, const AttrEntry& attr, bool notify) {
+  return PutWithResult(ino, attr, notify).inode;
+}
+
+InodeCache::PutResult InodeCache::PutWithResult(Ino ino, const AttrEntry& attr,
+                                                bool notify) {
+  PutResult res;
+  auto update = [&](const InodeSPtr& current) {
+    const auto r = current->PutIf(attr);
+    const PutOutcome outcome =
+        !r.updated ? PutOutcome::kUnchanged
+                   : (r.content_changed ? PutOutcome::kContentUpdated
+                                        : PutOutcome::kMetaOnlyUpdated);
+    res = {current, outcome, r.prev};
+  };
   InodeSPtr inode = Get(ino);
   if (inode != nullptr) {
-    inode->PutIf(attr);
-    return inode;
+    update(inode);
+  } else {
+    inode = Inode::New(attr);
+    shard_map_.withWLock(
+        [&](Map& map) {
+          auto [it, inserted] = map.try_emplace(ino, inode);
+          if (inserted) {
+            total_count_ << 1;
+            res = {inode, PutOutcome::kInserted, {}};
+          } else {
+            update(it->second);
+          }
+        },
+        ino);
   }
 
-  // slow path
-  inode = Inode::New(attr);
-  shard_map_.withWLock(
-      [this, ino, &attr, &inode](Map& map) mutable {
-        auto [it, inserted] = map.try_emplace(ino, inode);
-        if (inserted) {
-          total_count_ << 1;
-
-        } else {
-          inode = it->second;
-          inode->PutIf(attr);
-        }
-      },
-      ino);
-
-  return inode;
+  // Callbacks may acquire session locks. Release shard and inode locks first.
+  if (notify &&
+      (res.outcome == PutOutcome::kInserted ||
+       res.outcome == PutOutcome::kContentUpdated) &&
+      attr.type() == pb::mds::FileType::FILE) {
+    NotifyInodeChange(ino);
+  }
+  return res;
 }
 
 void InodeCache::Delete(Ino ino) {
@@ -333,7 +389,7 @@ bool InodeCache::Load(const Json::Value& value) {
           xattr_item["value"].asString();
     }
 
-    Put(attr.ino(), attr);
+    Put(attr.ino(), attr, /*notify=*/false);
     ++count;
   }
 

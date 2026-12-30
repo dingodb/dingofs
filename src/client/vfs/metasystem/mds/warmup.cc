@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "client/vfs/metasystem/mds/chunk.h"
 #include "client/vfs/metasystem/mds/chunk_memo.h"
 #include "client/vfs/metasystem/mds/mds_client.h"
@@ -279,8 +280,13 @@ Status WarmupProcessor::DoWarmupSmallFileChunk(Ino parent,
                            parent, inos.size());
 
   std::vector<MDSClient::ReadSliceInEntry> in_entries;
+  absl::flat_hash_map<Ino, Inode::MetaSnapshot> pre_stamps;
+  pre_stamps.reserve(inos.size());
   in_entries.reserve(inos.size());
   for (const auto& ino : inos) {
+    if (auto inode = inode_cache_.Get(ino); inode && !inode->IsDeleted()) {
+      pre_stamps.emplace(ino, inode->Snapshot());
+    }
     MDSClient::ReadSliceInEntry in_entry;
     in_entry.ino = ino;
     in_entry.index = 0;
@@ -294,7 +300,18 @@ Status WarmupProcessor::DoWarmupSmallFileChunk(Ino parent,
   if (!status.ok() && !status.IsNotFound()) return status;
 
   for (const auto& entry : out_entries) {
+    auto it = pre_stamps.find(entry.ino);
+    if (it == pre_stamps.end()) continue;
+    auto is_still_valid = [&]() {
+      auto cur = inode_cache_.Get(entry.ino);
+      return cur != nullptr && !cur->IsDeleted() &&
+             cur->Snapshot().SameContent(it->second);
+    };
+    if (!is_still_valid()) continue;
     read_chunk_cache_.Put(entry.ino, entry.chunk);
+    if (!is_still_valid()) {
+      read_chunk_cache_.Delete(entry.ino, entry.chunk.index());
+    }
   }
 
   return Status::OK();

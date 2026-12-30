@@ -73,6 +73,12 @@ DEFINE_uint32(vfs_meta_bg_executor_max_pending_num, 8192,
 DEFINE_uint32(vfs_meta_copy_file_range_max_chunks_per_rpc, 256,
               "Max dst chunks affected by one CopyFileRange RPC window.");
 
+namespace {
+bool IsCommitUncertain(const Status& status) {
+  return status.IsNetError() || status.IsTimeout();
+}
+}  // namespace
+
 MDSMetaSystemUPtr MDSMetaSystem::Build(const std::string& fs_name,
                                        const std::string& mds_addrs,
                                        const ClientId& client_id,
@@ -126,9 +132,14 @@ MDSMetaSystem::MDSMetaSystem(mds::FsInfoEntry fs_info_entry,
                            bg_executor_, mds_client_),
       warmup_processor_(fs_info_.GetFsId(), bg_executor_, chunk_memo_,
                         mds_client_, inode_cache_, dentry_cache_,
-                        read_chunk_cache_, access_stats_map_) {}
+                        read_chunk_cache_, access_stats_map_) {
+  inode_cache_.SetOnInodeChange([this](Ino ino) {
+    DeleteChunkFromReadCache(ino);
+    InvalidateFileSessionReadCache(ino);
+  });
+}
 
-MDSMetaSystem::~MDSMetaSystem() {}  // NOLINT
+MDSMetaSystem::~MDSMetaSystem() { inode_cache_.ClearOnInodeChange(); }
 
 Status MDSMetaSystem::Init(bool skip_mount) {
   LOG(INFO) << fmt::format("[meta.fs] init, skip_mount({}).", skip_mount);
@@ -190,6 +201,7 @@ void MDSMetaSystem::Stop(bool skip_unmount) {
   executor_.Stop();
 
   bg_executor_.Stop();
+  inode_cache_.ClearOnInodeChange();
 
   // Skipped when this is the old process handing off its session to the new
   // process.
@@ -593,8 +605,8 @@ Status MDSMetaSystem::Create(ContextSPtr ctx, Ino parent,
                                    session_id, attr_entry, parent_attr_entry);
   if (!status.ok()) return status;
 
-  PutInodeToCache(parent_attr_entry);
-  InodeSPtr inode = PutInodeToCache(attr_entry);
+  PutInodeToCache(parent_attr_entry, /*notify=*/false);
+  InodeSPtr inode = PutInodeToCache(attr_entry, /*notify=*/false);
   *attr = inode->ToAttr();
 
   dir_iterator_manager_.InsertEntry(parent, name, attr->ino);
@@ -636,8 +648,8 @@ Status MDSMetaSystem::MkNod(ContextSPtr ctx, Ino parent,
                                   attr_entry, parent_attr_entry);
   if (!status.ok()) return status;
 
-  PutInodeToCache(parent_attr_entry);
-  auto inode = PutInodeToCache(attr_entry);
+  PutInodeToCache(parent_attr_entry, /*notify=*/false);
+  auto inode = PutInodeToCache(attr_entry, /*notify=*/false);
   *attr = inode->ToAttr();
 
   dir_iterator_manager_.InsertEntry(parent, name, attr->ino);
@@ -820,7 +832,12 @@ Status MDSMetaSystem::Open(ContextSPtr ctx, Ino ino, int flags, uint64_t fh,
   if (!status.ok()) {
     LOG(ERROR) << fmt::format("[meta.fs.{}.{}] open file fail, error({}).", ino,
                               fh, status.ToString());
-    if ((flags & O_TRUNC) && status.IsNetError()) *keep_cache = false;
+    if ((flags & O_TRUNC) && IsCommitUncertain(status)) {
+      *keep_cache = false;
+      DeleteChunkFromReadCache(ino);
+      InvalidateFileSessionReadCache(ino);
+      DeleteInodeFromCache(ino);
+    }
     file_session_map_.Delete(ino, fh);
 
   } else {
@@ -884,6 +901,11 @@ Status MDSMetaSystem::RollbackFile(ContextSPtr ctx, Ino ino, uint64_t fh) {
   auto status = mds_client_.RollbackFile(ctx, ino, last_write_length,
                                          checkpoint, attr_entry, shrink_file);
   if (!status.ok()) {
+    if (IsCommitUncertain(status)) {
+      DeleteChunkFromReadCache(ino);
+      InvalidateFileSessionReadCache(ino, /*skip_if_uncommitted=*/false);
+      DeleteInodeFromCache(ino);
+    }
     LOG(ERROR) << fmt::format(
         "[meta.fs.{}.{}] rollback write length fail, checkpoint({}) "
         "error({}).",
@@ -891,12 +913,13 @@ Status MDSMetaSystem::RollbackFile(ContextSPtr ctx, Ino ino, uint64_t fh) {
     return status;
   }
 
-  PutInodeToCache(attr_entry);
+  const bool did_rollback = shrink_file || attr_entry.length() <= checkpoint;
+  PutInodeToCache(attr_entry, /*notify=*/!did_rollback);
 
   // Length at or below the checkpoint means this round never reached the MDS
   // (e.g. quota rejected it): nothing to shrink, but the local write memo must
   // still go. Beyond that another writer moved the length, leave it alone.
-  if (shrink_file || attr_entry.length() <= checkpoint) {
+  if (did_rollback) {
     ResetFileChunkSet(ino, attr_entry.length(), "rollback");
   }
 
@@ -1148,8 +1171,8 @@ Status MDSMetaSystem::MkDir(ContextSPtr ctx, Ino parent,
                                   attr_entry, parent_attr_entry);
   if (!status.ok()) return status;
 
-  PutInodeToCache(parent_attr_entry);
-  auto inode = PutInodeToCache(attr_entry);
+  PutInodeToCache(parent_attr_entry, /*notify=*/false);
+  auto inode = PutInodeToCache(attr_entry, /*notify=*/false);
   *attr = inode->ToAttr();
 
   dir_iterator_manager_.InsertEntry(parent, name, attr->ino);
@@ -1174,7 +1197,7 @@ Status MDSMetaSystem::RmDir(ContextSPtr ctx, Ino parent,
   }
 
   DeleteInodeFromCache(ino);
-  PutInodeToCache(parent_attr_entry);
+  PutInodeToCache(parent_attr_entry, /*notify=*/false);
 
   dentry_cache_.Delete(parent, name);
   dir_iterator_manager_.DeleteEntry(parent, name);
@@ -1278,8 +1301,8 @@ Status MDSMetaSystem::Link(ContextSPtr ctx, Ino ino, Ino new_parent,
     return status;
   }
 
-  PutInodeToCache(parent_attr_entry);
-  auto inode = PutInodeToCache(attr_entry);
+  PutInodeToCache(parent_attr_entry, /*notify=*/false);
+  auto inode = PutInodeToCache(attr_entry, /*notify=*/true);
   *attr = inode->ToAttr();
 
   dir_iterator_manager_.InsertEntry(new_parent, new_name, attr->ino);
@@ -1301,12 +1324,14 @@ Status MDSMetaSystem::Unlink(ContextSPtr ctx, Ino parent,
     return status;
   }
 
-  PutInodeToCache(parent_attr_entry);
+  PutInodeToCache(parent_attr_entry, /*notify=*/false);
 
   if (mds::IsDeleted(attr_entry)) {
+    DeleteChunkFromReadCache(attr_entry.ino());
+    InvalidateFileSessionReadCache(attr_entry.ino());
     DeleteInodeFromCache(attr_entry.ino());
   } else {
-    PutInodeToCache(attr_entry);
+    PutInodeToCache(attr_entry, /*notify=*/true);
   }
 
   dentry_cache_.Delete(parent, name);
@@ -1336,8 +1361,8 @@ Status MDSMetaSystem::Symlink(ContextSPtr ctx, Ino parent,
     return status;
   }
 
-  PutInodeToCache(parent_attr_entry);
-  auto inode = PutInodeToCache(attr_entry);
+  PutInodeToCache(parent_attr_entry, /*notify=*/false);
+  auto inode = PutInodeToCache(attr_entry, /*notify=*/false);
   *attr = inode->ToAttr();
 
   dir_iterator_manager_.InsertEntry(parent, name, attr->ino);
@@ -1453,9 +1478,17 @@ Status MDSMetaSystem::SetAttr(ContextSPtr ctx, Ino ino, int set,
 
   MDSClient::AttrWithChunkOut out;
   auto status = mds_client_.SetAttr(ctx, ino, attr, set, out);
-  if (!status.ok()) return status;
+  if (!status.ok()) {
+    if ((set & kSetAttrSize) && IsCommitUncertain(status)) {
+      DeleteChunkFromReadCache(ino);
+      InvalidateFileSessionReadCache(ino);
+      DeleteInodeFromCache(ino);
+    }
+    return status;
+  }
 
-  auto inode = PutInodeToCache(out.attr_entry);
+  auto inode =
+      PutInodeToCache(out.attr_entry, /*notify=*/!(set & kSetAttrSize));
   *out_attr = inode->ToAttr();
 
   // update file length, need update local chunk cache write length
@@ -1493,10 +1526,15 @@ Status MDSMetaSystem::Fallocate(ContextSPtr ctx, Ino ino, int mode,
   auto file_session = file_session_map_.GetSession(ino);
   const bool collapse = mode == FALLOC_FL_COLLAPSE_RANGE;
   if (!status.ok()) {
-    if (status.IsNetError()) {
+    if (IsCommitUncertain(status)) {
       chunk_memo_.Forget(ino);
-      if (collapse && file_session != nullptr)
+      DeleteChunkFromReadCache(ino);
+      if (collapse && file_session != nullptr) {
         file_session->GetChunkSet()->Reset();
+      } else {
+        InvalidateFileSessionReadCache(ino);
+      }
+      DeleteInodeFromCache(ino);
     }
     return status;
   }
@@ -1504,7 +1542,7 @@ Status MDSMetaSystem::Fallocate(ContextSPtr ctx, Ino ino, int mode,
   chunk_memo_.Forget(ino);
   DeleteChunkFromReadCache(ino);
   modify_time_memo_.Remember(ino);
-  PutInodeToCache(out.attr_entry);
+  auto put_res = PutInodeToCacheWithResult(out.attr_entry, /*notify=*/false);
 
   if (file_session != nullptr) {
     if (collapse) {
@@ -1512,8 +1550,12 @@ Status MDSMetaSystem::Fallocate(ContextSPtr ctx, Ino ino, int mode,
       // chunk. Reset rather than trying to delete and renumber individual
       // entries.
       file_session->GetChunkSet()->Reset();
-    } else if (!out.effected_chunks.empty()) {
-      file_session->GetChunkSet()->Put(out.effected_chunks, "fallocate");
+    } else {
+      if (put_res.HasVersionGap(out.attr_entry.version()))
+        InvalidateFileSessionReadCache(ino);
+      if (!out.effected_chunks.empty()) {
+        file_session->GetChunkSet()->Put(out.effected_chunks, "fallocate");
+      }
     }
     file_session->GetChunkSet()->SetFlushCheckpoint(out.attr_entry.length());
   }
@@ -1553,7 +1595,7 @@ Status MDSMetaSystem::SetXattr(ContextSPtr ctx, Ino ino,
     return status;
   }
 
-  PutInodeToCache(attr_entry);
+  PutInodeToCache(attr_entry, /*notify=*/true);
 
   return Status::OK();
 }
@@ -1568,7 +1610,7 @@ Status MDSMetaSystem::RemoveXattr(ContextSPtr ctx, Ino ino,
     return status;
   }
 
-  PutInodeToCache(attr_entry);
+  PutInodeToCache(attr_entry, /*notify=*/true);
 
   return Status::OK();
 }
@@ -1615,22 +1657,19 @@ Status MDSMetaSystem::FetchInode(ContextSPtr& ctx, Ino ino, InodeSPtr& inode) {
   LOG_DEBUG << fmt::format("[meta.fs.{}] fetch inode success, reason({}).", ino,
                            ctx->reason);
 
-  InodeSPtr old_inode = GetInodeFromCache(ino);
-  uint64_t old_mtime = old_inode != nullptr ? old_inode->Mtime() : 0;
-
   inode = PutInodeToCache(attr_entry);
-
-  // check whether mtime changed
-  // if changed, update file session's chunk is not completed
-  if (old_mtime != 0 && old_mtime != inode->Mtime()) {
-    InvalidateFileSessionReadCache(ino);
-  }
 
   return Status::OK();
 }
 
-InodeSPtr MDSMetaSystem::PutInodeToCache(const AttrEntry& attr_entry) {
-  return inode_cache_.Put(attr_entry.ino(), attr_entry);
+InodeCache::PutResult MDSMetaSystem::PutInodeToCacheWithResult(
+    const AttrEntry& attr_entry, bool notify) {
+  return inode_cache_.PutWithResult(attr_entry.ino(), attr_entry, notify);
+}
+
+InodeSPtr MDSMetaSystem::PutInodeToCache(const AttrEntry& attr_entry,
+                                         bool notify) {
+  return inode_cache_.Put(attr_entry.ino(), attr_entry, notify);
 }
 
 InodeSPtr MDSMetaSystem::GetInode(FileSessionSPtr& file_session,
@@ -1674,10 +1713,13 @@ Status MDSMetaSystem::Rename(ContextSPtr ctx, Ino old_parent,
     return status;
   }
 
-  PutInodeToCache(result.old_parent_attr);
-  if (new_parent != old_parent) PutInodeToCache(result.new_parent_attr);
-  PutInodeToCache(result.child_attr);
-  PutInodeToCache(result.deleted_attr);
+  PutInodeToCache(result.old_parent_attr, /*notify=*/false);
+  if (new_parent != old_parent)
+    PutInodeToCache(result.new_parent_attr, /*notify=*/false);
+  PutInodeToCache(result.child_attr, /*notify=*/true);
+  if (result.deleted_attr.ino() != 0) {
+    PutInodeToCache(result.deleted_attr, /*notify=*/true);
+  }
 
   dentry_cache_.Delete(old_parent, old_name);
   dentry_cache_.Delete(new_parent, new_name);
@@ -1733,7 +1775,11 @@ Status MDSMetaSystem::DoFlushFile(ContextSPtr ctx, InodeSPtr inode,
   chunk_set->SetFlushCheckpoint(last_write_length);
 
   modify_time_memo_.Remember(ino);
-  PutInodeToCache(attr_entry);
+  auto put_res = PutInodeToCacheWithResult(attr_entry, /*notify=*/false);
+  if (put_res.HasVersionGap(attr_entry.version())) {
+    DeleteChunkFromReadCache(ino);
+    InvalidateFileSessionReadCache(ino);
+  }
 
   return Status::OK();
 }
@@ -1794,11 +1840,17 @@ void MDSMetaSystem::LaunchWriteSlice(ContextSPtr& ctx, ChunkSetSPtr chunk_set,
                   "[meta.fs.{}] writeslice done, task({}) status({}).", ino,
                   task->TaskID(), status.ToString());
 
-              meta_system->PutInodeToCache(result.attr);
+              auto put_res = meta_system->PutInodeToCacheWithResult(
+                  result.attr, /*notify=*/false);
               meta_system->DeleteChunkFromReadCache(ino);
-              auto status = chunk_set->FinishCommitTask(task, result.chunks);
-              if (status.ok()) {
+              if (put_res.HasVersionGap(result.attr.version()))
+                meta_system->InvalidateFileSessionReadCache(ino);
+              auto finish_status =
+                  chunk_set->FinishCommitTask(task, result.chunks);
+              if (finish_status.ok()) {
                 meta_system->chunk_memo_.Remember(ino, result.chunks);
+              } else {
+                meta_system->InvalidateFileSessionReadCache(ino);
               }
 
             } else {
@@ -2010,9 +2062,12 @@ void MDSMetaSystem::ResetFileChunkSet(Ino ino, uint64_t length,
   DeleteChunkFromReadCache(ino);
 }
 
-void MDSMetaSystem::InvalidateFileSessionReadCache(Ino ino) {
+void MDSMetaSystem::InvalidateFileSessionReadCache(Ino ino,
+                                                   bool skip_if_uncommitted) {
   auto file_session = file_session_map_.GetSession(ino);
-  if (file_session != nullptr) file_session->InvalidateReadCache(true);
+  if (file_session != nullptr) {
+    file_session->InvalidateReadCache(skip_if_uncommitted);
+  }
 }
 
 void MDSMetaSystem::IncLookupCount(Ino ino, Ino child_ino) {
@@ -2085,15 +2140,25 @@ Status MDSMetaSystem::CopyFileRange(ContextSPtr ctx, Ino src_ino,
 
   MDSClient::AttrWithChunkOut out;
   status = mds_client_.CopyFileRange(ctx, param, out);
-  if (!status.ok()) return status;
+  if (!status.ok()) {
+    if (IsCommitUncertain(status)) {
+      chunk_memo_.Forget(dst_ino);
+      DeleteChunkFromReadCache(dst_ino);
+      InvalidateFileSessionReadCache(dst_ino);
+      DeleteInodeFromCache(dst_ino);
+    }
+    return status;
+  }
 
   *bytes_copied = out.bytes_copied;
 
-  PutInodeToCache(out.attr_entry);
+  auto put_res = PutInodeToCacheWithResult(out.attr_entry, /*notify=*/false);
 
   auto file_session = file_session_map_.GetSession(dst_ino);
   if (file_session != nullptr) {
     auto& chunk_set = file_session->GetChunkSet();
+    if (put_res.HasVersionGap(out.attr_entry.version()))
+      InvalidateFileSessionReadCache(dst_ino);
     if (!out.effected_chunks.empty()) {
       chunk_set->Put(out.effected_chunks, "copyfilerange");
     }

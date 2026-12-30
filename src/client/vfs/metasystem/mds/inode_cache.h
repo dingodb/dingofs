@@ -17,9 +17,11 @@
 
 #include <sys/types.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -180,7 +182,25 @@ class Inode {
     xattrs_.erase(name);
   }
 
-  bool PutIf(const AttrEntry& attr);
+  struct MetaSnapshot {
+    uint64_t version{0};
+    uint64_t mtime{0};
+    uint64_t ctime{0};
+    uint64_t length{0};
+
+    bool SameContent(const MetaSnapshot& other) const {
+      return mtime == other.mtime && ctime == other.ctime &&
+             length == other.length;
+    }
+  };
+  struct PutResult {
+    bool updated{false};
+    bool content_changed{false};
+    MetaSnapshot prev;
+  };
+
+  MetaSnapshot Snapshot() const;
+  PutResult PutIf(const AttrEntry& attr);
 
   Attr ToAttr() const;
   AttrEntry ToAttrEntry() const;
@@ -242,7 +262,32 @@ class InodeCache {
     return std::make_unique<InodeCache>(fs_id);
   }
 
-  InodeSPtr Put(Ino ino, const AttrEntry& attr);
+  using OnInodeChangeCallback = std::function<void(Ino)>;
+  void SetOnInodeChange(OnInodeChangeCallback cb);
+  void ClearOnInodeChange();
+
+  enum class PutOutcome : uint8_t {
+    kUnchanged = 0,
+    kInserted,
+    kMetaOnlyUpdated,
+    kContentUpdated,
+  };
+  struct PutResult {
+    InodeSPtr inode;
+    PutOutcome outcome{PutOutcome::kUnchanged};
+    Inode::MetaSnapshot prev;
+
+    bool IsDirectSuccessor(uint64_t version) const {
+      return (outcome == PutOutcome::kMetaOnlyUpdated ||
+              outcome == PutOutcome::kContentUpdated) &&
+             version == prev.version + 1;
+    }
+    bool HasVersionGap(uint64_t version) const {
+      return outcome != PutOutcome::kUnchanged && !IsDirectSuccessor(version);
+    }
+  };
+  PutResult PutWithResult(Ino ino, const AttrEntry& attr, bool notify = true);
+  InodeSPtr Put(Ino ino, const AttrEntry& attr, bool notify = true);
   void Delete(Ino ino);
 
   InodeSPtr Get(Ino ino);
@@ -258,6 +303,14 @@ class InodeCache {
   bool Load(const Json::Value& value);
 
  private:
+  void NotifyInodeChange(Ino ino) const;
+  struct alignas(64) CallbackLockStripe {
+    mutable utils::RWLock lock;
+  };
+  static constexpr size_t kCallbackLockStripes = 16;
+  std::array<CallbackLockStripe, kCallbackLockStripes> callback_locks_;
+  OnInodeChangeCallback on_inode_change_;
+
   using Map = absl::btree_map<Ino, InodeSPtr>;
 
   const uint32_t fs_id_{0};

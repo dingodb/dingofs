@@ -110,21 +110,8 @@ bool FileSession::HasMultipleWriters() {
   return false;
 }
 
-void FileSession::InvalidateReadCache(bool just_readonly) {
-  utils::WriteLockGuard lk(lock_);
-
-  if (just_readonly && !IsAllReadOnly()) return;
-
-  chunk_set_->InvalidateReadCache();
-}
-
-bool FileSession::IsAllReadOnly() {
-  for (const auto& [_, session_info] : session_id_map_) {
-    if (session_info.IsDeleted()) continue;
-    if ((session_info.flags & O_ACCMODE) != O_RDONLY) return false;
-  }
-
-  return true;
+void FileSession::InvalidateReadCache(bool skip_if_uncommitted) {
+  chunk_set_->InvalidateReadCache(skip_if_uncommitted);
 }
 
 size_t FileSession::Size() {
