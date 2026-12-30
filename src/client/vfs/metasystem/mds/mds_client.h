@@ -376,7 +376,8 @@ Status MDSClient::SendRequest(ContextSPtr ctx, SpanScopeSPtr& span,
         is_refresh_mds = true;
         continue;
 
-      } else if (status.Errno() == pb::error::ENOT_SERVE) {
+      } else if (status.Errno() == pb::error::ENOT_SERVE ||
+                 status.Errno() == pb::error::ESERVICE_STOPPED) {
         ProcessNotServe();
         is_refresh_mds = true;
         continue;

@@ -688,6 +688,32 @@ TEST_F(MDSClientTest, Failover) {
   }
 }
 
+TEST_F(MDSClientTest, ServiceStopped) {
+  MockMDSServer other;
+  ASSERT_NO_FATAL_FAILURE(other.Start());
+  const std::vector<pb::mds::MDS> mdses = {mds_server_.Entry(kMdsId),
+                                           other.Entry(kMdsId + 1)};
+  mds_server_.ServeMDSList(mdses);
+  other.ServeMDSList(mdses);
+  ASSERT_TRUE(mds_client_->Start().ok());
+
+  // a stopping mds is not asked again: the request moves to the other one
+  std::atomic<int> calls{0};
+  std::atomic<int> other_calls{0};
+  EXPECT_CALL(mds_service_, Heartbeat(_, _, _, _))
+      .WillRepeatedly(Counting(
+          &calls, Reply(pb::error::ESERVICE_STOPPED, "service is stopped")));
+  EXPECT_CALL(other.service(), Heartbeat(_, _, _, _))
+      .WillRepeatedly(Counting(&other_calls, Reply(pb::error::OK)));
+
+  // mds are picked at random: loop until the stopping one is hit
+  for (int i = 0; i < 64 && calls == 0; i++) {
+    EXPECT_TRUE(mds_client_->Heartbeat(kMemberId, kMemberIp, kMemberPort).ok())
+        << i;
+  }
+  EXPECT_EQ(calls, 1);
+}
+
 TEST_F(MDSClientTest, ServerDown) {
   MockMDSServer other;
   ASSERT_NO_FATAL_FAILURE(other.Start());

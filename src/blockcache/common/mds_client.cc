@@ -205,6 +205,7 @@ bool MDSClientImpl::ShouldRetry(Status status) {
       {pb::error::ENOT_SERVE, true},
       {pb::error::EINTERNAL, true},
       {pb::error::ENOT_CAN_CONNECTED, true},
+      {pb::error::ESERVICE_STOPPED, true},
   };
   return status.IsNetError() || should_retry_errnos.contains(status.Errno());
 }
