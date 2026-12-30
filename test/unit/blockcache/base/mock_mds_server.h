@@ -90,6 +90,12 @@ class MockMDSService : public pb::mds::MDSService {
                pb::mds::ListMembersResponse* response,
                google::protobuf::Closure* done),
               (override));
+  MOCK_METHOD(void, ReadDir,
+              (google::protobuf::RpcController * controller,
+               const pb::mds::ReadDirRequest* request,
+               pb::mds::ReadDirResponse* response,
+               google::protobuf::Closure* done),
+              (override));
   MOCK_METHOD(void, Lookup,
               (google::protobuf::RpcController * controller,
                const pb::mds::LookupRequest* request,
@@ -145,6 +151,7 @@ class MockMDSServer {
     ON_CALL(service_, Heartbeat(_, _, _, _)).WillByDefault(Unexpected());
     ON_CALL(service_, ListMembers(_, _, _, _)).WillByDefault(Unexpected());
     ON_CALL(service_, Lookup(_, _, _, _)).WillByDefault(Unexpected());
+    ON_CALL(service_, ReadDir(_, _, _, _)).WillByDefault(Unexpected());
     ServeMDSList({});
   }
 
