@@ -51,6 +51,24 @@ namespace dingofs {
 namespace client {
 namespace vfs {
 namespace meta {
+namespace {
+PageCacheStamp MakePageCacheStamp(const Attr& attr) {
+  return {.mtime = attr.mtime, .ctime = attr.ctime, .length = attr.length};
+}
+
+PageCacheStamp MakePageCacheStamp(const AttrEntry& attr) {
+  return {
+      .mtime = attr.mtime(), .ctime = attr.ctime(), .length = attr.length()};
+}
+
+PageCacheStamp MakePageCacheStamp(const Inode::MetaSnapshot& snap) {
+  return {.mtime = snap.mtime, .ctime = snap.ctime, .length = snap.length};
+}
+
+PageCacheStamp MakePageCacheStamp(const Inode& inode) {
+  return MakePageCacheStamp(inode.Snapshot());
+}
+}  // namespace
 
 const uint32_t kMaxXAttrNameLength = 255;
 const uint32_t kMaxXAttrValueLength = 64 * 1024;
@@ -584,10 +602,6 @@ Status MDSMetaSystem::Lookup(ContextSPtr ctx, Ino parent,
 
   if (attr->nlink == 0) return Status::NotExist("inode is deleted");
 
-  if (!ctx->inner_req) {
-    modify_time_memo_.UpdateKernelMtime(attr->ino, attr->mtime);
-  }
-
   ctx->AddLatencyTrace("corr", duration.ElapsedUs(true));
 
   return Status::OK();
@@ -617,7 +631,10 @@ Status MDSMetaSystem::Create(ContextSPtr ctx, Ino parent,
   file_session->SetInode(inode);
   file_session->GetChunkSet()->InitFlushCheckpoint(inode->Length());
 
-  modify_time_memo_.UpdateKernelMtime(attr->ino, attr->mtime);
+  if (attr->type == FileType::kFile) {
+    modify_time_memo_.UpdatePageCacheStamp(attr->ino,
+                                           MakePageCacheStamp(*attr));
+  }
 
   return Status::OK();
 }
@@ -654,7 +671,10 @@ Status MDSMetaSystem::MkNod(ContextSPtr ctx, Ino parent,
 
   dir_iterator_manager_.InsertEntry(parent, name, attr->ino);
 
-  modify_time_memo_.UpdateKernelMtime(attr->ino, attr->mtime);
+  if (attr->type == FileType::kFile) {
+    modify_time_memo_.UpdatePageCacheStamp(attr->ino,
+                                           MakePageCacheStamp(*attr));
+  }
 
   return Status::OK();
 }
@@ -805,22 +825,26 @@ Status MDSMetaSystem::Open(ContextSPtr ctx, Ino ino, int flags, uint64_t fh,
     if (inode->IsDeleted()) {
       LOG(WARNING) << fmt::format(
           "[meta.fs.{}.{}] open file skipped, file is deleted.", ino, fh);
+      file_session_map_.Delete(ino, fh);
       return Status::NotExist("file is deleted");
     }
 
     file_session->SetInode(inode);
 
-    if (!(flags & O_TRUNC)) {
+    if (!(flags & O_TRUNC) && inode->IsAttrFresh()) {
       file_session->GetChunkSet()->InitFlushCheckpoint(inode->Length());
 
-      // launch async open
+      // AsyncOpen can refresh the shared inode before it returns.
+      const PageCacheStamp stamp = MakePageCacheStamp(*inode);
       if (!AsyncOpen(ctx, ino, flags, fh, file_session)) {
         LOG(ERROR) << fmt::format("[meta.fs.{}.{}] async open file fail.", ino,
                                   fh);
+        file_session_map_.Delete(ino, fh);
         return Status::Internal("submit async open task fail");
       }
 
-      if (inode->Mtime() > modify_time_memo_.GetKernelMtime(ino)) {
+      if (!modify_time_memo_.CheckAndUpdatePageCacheStamp(
+              ino, stamp, /*force_invalidate=*/false)) {
         *keep_cache = false;
       }
 
@@ -833,21 +857,24 @@ Status MDSMetaSystem::Open(ContextSPtr ctx, Ino ino, int flags, uint64_t fh,
     LOG(ERROR) << fmt::format("[meta.fs.{}.{}] open file fail, error({}).", ino,
                               fh, status.ToString());
     if ((flags & O_TRUNC) && IsCommitUncertain(status)) {
+      modify_time_memo_.ForgetPageCacheStamp(ino);
       *keep_cache = false;
       DeleteChunkFromReadCache(ino);
       InvalidateFileSessionReadCache(ino);
       DeleteInodeFromCache(ino);
     }
     file_session_map_.Delete(ino, fh);
+    return status;
+  }
 
-  } else {
-    if (flags & O_TRUNC) *keep_cache = false;
-
-    auto inode = GetInodeFromCache(ino);
-    if (inode == nullptr ||
-        inode->Mtime() > modify_time_memo_.GetKernelMtime(ino)) {
-      *keep_cache = false;
-    }
+  inode = GetInodeFromCache(ino);
+  const bool force_invalidate = (flags & O_TRUNC) != 0;
+  if (inode == nullptr) {
+    *keep_cache = false;
+    modify_time_memo_.ForgetPageCacheStamp(ino);
+  } else if (!modify_time_memo_.CheckAndUpdatePageCacheStamp(
+                 ino, MakePageCacheStamp(*inode), force_invalidate)) {
+    *keep_cache = false;
   }
 
   return status;
@@ -902,6 +929,7 @@ Status MDSMetaSystem::RollbackFile(ContextSPtr ctx, Ino ino, uint64_t fh) {
                                          checkpoint, attr_entry, shrink_file);
   if (!status.ok()) {
     if (IsCommitUncertain(status)) {
+      modify_time_memo_.ForgetPageCacheStamp(ino);
       DeleteChunkFromReadCache(ino);
       InvalidateFileSessionReadCache(ino, /*skip_if_uncommitted=*/false);
       DeleteInodeFromCache(ino);
@@ -914,6 +942,7 @@ Status MDSMetaSystem::RollbackFile(ContextSPtr ctx, Ino ino, uint64_t fh) {
   }
 
   const bool did_rollback = shrink_file || attr_entry.length() <= checkpoint;
+  if (did_rollback) modify_time_memo_.ForgetPageCacheStamp(ino);
   PutInodeToCache(attr_entry, /*notify=*/!did_rollback);
 
   // Length at or below the checkpoint means this round never reached the MDS
@@ -1177,8 +1206,6 @@ Status MDSMetaSystem::MkDir(ContextSPtr ctx, Ino parent,
 
   dir_iterator_manager_.InsertEntry(parent, name, attr->ino);
 
-  modify_time_memo_.UpdateKernelMtime(attr->ino, attr->mtime);
-
   return Status::OK();
 }
 
@@ -1273,7 +1300,6 @@ Status MDSMetaSystem::ReadDir(ContextSPtr ctx, Ino ino, uint64_t fh,
     }
 
     dir_iterator->MarkEmitted(offset);
-    modify_time_memo_.UpdateKernelMtime(entry.attr.ino, entry.attr.mtime);
     ++count;
   }
 
@@ -1307,8 +1333,6 @@ Status MDSMetaSystem::Link(ContextSPtr ctx, Ino ino, Ino new_parent,
 
   dir_iterator_manager_.InsertEntry(new_parent, new_name, attr->ino);
 
-  modify_time_memo_.UpdateKernelMtime(attr->ino, attr->mtime);
-
   return Status::OK();
 }
 
@@ -1327,6 +1351,7 @@ Status MDSMetaSystem::Unlink(ContextSPtr ctx, Ino parent,
   PutInodeToCache(parent_attr_entry, /*notify=*/false);
 
   if (mds::IsDeleted(attr_entry)) {
+    modify_time_memo_.ForgetPageCacheStamp(attr_entry.ino());
     DeleteChunkFromReadCache(attr_entry.ino());
     InvalidateFileSessionReadCache(attr_entry.ino());
     DeleteInodeFromCache(attr_entry.ino());
@@ -1366,8 +1391,6 @@ Status MDSMetaSystem::Symlink(ContextSPtr ctx, Ino parent,
   *attr = inode->ToAttr();
 
   dir_iterator_manager_.InsertEntry(parent, name, attr->ino);
-
-  modify_time_memo_.UpdateKernelMtime(attr->ino, attr->mtime);
 
   return Status::OK();
 }
@@ -1424,10 +1447,6 @@ Status MDSMetaSystem::GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) {
     return Status::NotExist("inode is deleted");
   }
 
-  if (!ctx->inner_req) {
-    modify_time_memo_.UpdateKernelMtime(attr->ino, attr->mtime);
-  }
-
   return Status::OK();
 }
 
@@ -1480,6 +1499,7 @@ Status MDSMetaSystem::SetAttr(ContextSPtr ctx, Ino ino, int set,
   auto status = mds_client_.SetAttr(ctx, ino, attr, set, out);
   if (!status.ok()) {
     if ((set & kSetAttrSize) && IsCommitUncertain(status)) {
+      modify_time_memo_.ForgetPageCacheStamp(ino);
       DeleteChunkFromReadCache(ino);
       InvalidateFileSessionReadCache(ino);
       DeleteInodeFromCache(ino);
@@ -1487,6 +1507,7 @@ Status MDSMetaSystem::SetAttr(ContextSPtr ctx, Ino ino, int set,
     return status;
   }
 
+  if (set & kSetAttrSize) modify_time_memo_.ForgetPageCacheStamp(ino);
   auto inode =
       PutInodeToCache(out.attr_entry, /*notify=*/!(set & kSetAttrSize));
   *out_attr = inode->ToAttr();
@@ -1506,7 +1527,6 @@ Status MDSMetaSystem::SetAttr(ContextSPtr ctx, Ino ino, int set,
   if (!status.ok()) return status;
 
   modify_time_memo_.Remember(ino);
-  modify_time_memo_.UpdateKernelMtime(ino, out_attr->mtime);
 
   return Status::OK();
 }
@@ -1527,6 +1547,7 @@ Status MDSMetaSystem::Fallocate(ContextSPtr ctx, Ino ino, int mode,
   const bool collapse = mode == FALLOC_FL_COLLAPSE_RANGE;
   if (!status.ok()) {
     if (IsCommitUncertain(status)) {
+      modify_time_memo_.ForgetPageCacheStamp(ino);
       chunk_memo_.Forget(ino);
       DeleteChunkFromReadCache(ino);
       if (collapse && file_session != nullptr) {
@@ -1542,6 +1563,7 @@ Status MDSMetaSystem::Fallocate(ContextSPtr ctx, Ino ino, int mode,
   chunk_memo_.Forget(ino);
   DeleteChunkFromReadCache(ino);
   modify_time_memo_.Remember(ino);
+  modify_time_memo_.ForgetPageCacheStamp(ino);
   auto put_res = PutInodeToCacheWithResult(out.attr_entry, /*notify=*/false);
 
   if (file_session != nullptr) {
@@ -1718,6 +1740,9 @@ Status MDSMetaSystem::Rename(ContextSPtr ctx, Ino old_parent,
     PutInodeToCache(result.new_parent_attr, /*notify=*/false);
   PutInodeToCache(result.child_attr, /*notify=*/true);
   if (result.deleted_attr.ino() != 0) {
+    if (mds::IsDeleted(result.deleted_attr)) {
+      modify_time_memo_.ForgetPageCacheStamp(result.deleted_attr.ino());
+    }
     PutInodeToCache(result.deleted_attr, /*notify=*/true);
   }
 
@@ -1776,6 +1801,10 @@ Status MDSMetaSystem::DoFlushFile(ContextSPtr ctx, InodeSPtr inode,
 
   modify_time_memo_.Remember(ino);
   auto put_res = PutInodeToCacheWithResult(attr_entry, /*notify=*/false);
+  if (put_res.IsDirectSuccessor(attr_entry.version())) {
+    modify_time_memo_.AdvancePageCacheStamp(
+        ino, MakePageCacheStamp(put_res.prev), MakePageCacheStamp(attr_entry));
+  }
   if (put_res.HasVersionGap(attr_entry.version())) {
     DeleteChunkFromReadCache(ino);
     InvalidateFileSessionReadCache(ino);
@@ -1849,7 +1878,13 @@ void MDSMetaSystem::LaunchWriteSlice(ContextSPtr& ctx, ChunkSetSPtr chunk_set,
                   chunk_set->FinishCommitTask(task, result.chunks);
               if (finish_status.ok()) {
                 meta_system->chunk_memo_.Remember(ino, result.chunks);
+                if (put_res.IsDirectSuccessor(result.attr.version())) {
+                  meta_system->modify_time_memo_.AdvancePageCacheStamp(
+                      ino, MakePageCacheStamp(put_res.prev),
+                      MakePageCacheStamp(result.attr));
+                }
               } else {
+                meta_system->modify_time_memo_.ForgetPageCacheStamp(ino);
                 meta_system->InvalidateFileSessionReadCache(ino);
               }
 
@@ -2142,6 +2177,7 @@ Status MDSMetaSystem::CopyFileRange(ContextSPtr ctx, Ino src_ino,
   status = mds_client_.CopyFileRange(ctx, param, out);
   if (!status.ok()) {
     if (IsCommitUncertain(status)) {
+      modify_time_memo_.ForgetPageCacheStamp(dst_ino);
       chunk_memo_.Forget(dst_ino);
       DeleteChunkFromReadCache(dst_ino);
       InvalidateFileSessionReadCache(dst_ino);
@@ -2151,6 +2187,11 @@ Status MDSMetaSystem::CopyFileRange(ContextSPtr ctx, Ino src_ino,
   }
 
   *bytes_copied = out.bytes_copied;
+
+  chunk_memo_.Forget(dst_ino);
+  DeleteChunkFromReadCache(dst_ino);
+  modify_time_memo_.Remember(dst_ino);
+  modify_time_memo_.ForgetPageCacheStamp(dst_ino);
 
   auto put_res = PutInodeToCacheWithResult(out.attr_entry, /*notify=*/false);
 
@@ -2164,10 +2205,6 @@ Status MDSMetaSystem::CopyFileRange(ContextSPtr ctx, Ino src_ino,
     }
     chunk_set->SetFlushCheckpoint(out.attr_entry.length());
   }
-
-  chunk_memo_.Forget(dst_ino);
-  DeleteChunkFromReadCache(dst_ino);
-  modify_time_memo_.Remember(dst_ino);
 
   return Status::OK();
 }

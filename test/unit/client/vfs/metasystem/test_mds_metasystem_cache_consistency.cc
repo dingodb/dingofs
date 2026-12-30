@@ -34,6 +34,7 @@
 #include "common/trace/context.h"
 #include "common/trace/trace_manager.h"
 #include "test/unit/client/vfs/mock/mock_compactor.h"
+#include "utils/time.h"
 
 namespace dingofs::client::vfs::meta {
 
@@ -48,6 +49,11 @@ class MDSMetaSystemCacheConsistencyTest : public ::testing::Test {
   class FakeMds : public pb::mds::MDSService {
    public:
     int port{0};
+    std::atomic<int> open_count{0};
+    std::atomic<bool> block_open{false};
+    std::promise<void> open_returned;
+    std::shared_future<void> resume_open = open_returned.get_future().share();
+
     std::atomic<uint64_t> version{1};
 
     std::atomic<uint64_t> atime{1}, mtime{1}, ctime{1}, length{4096};
@@ -132,6 +138,11 @@ class MDSMetaSystemCacheConsistencyTest : public ::testing::Test {
               google::protobuf::Closure* done) override {
       brpc::ClosureGuard guard(done);
       if (FailIfRequested(controller)) return;
+      ++open_count;
+      if (block_open.load()) {
+        EXPECT_EQ(resume_open.wait_for(std::chrono::seconds(3)),
+                  std::future_status::ready);
+      }
       SimulateOpen();
       if (request->flags() & O_TRUNC) {
         length = 0;
@@ -139,6 +150,12 @@ class MDSMetaSystemCacheConsistencyTest : public ::testing::Test {
         ++ctime;
       }
       FillInode(response->mutable_inode());
+    }
+
+    void Release(google::protobuf::RpcController*,
+                 const pb::mds::ReleaseRequest*, pb::mds::ReleaseResponse*,
+                 google::protobuf::Closure* done) override {
+      brpc::ClosureGuard guard(done);
     }
 
     void Lookup(google::protobuf::RpcController*, const pb::mds::LookupRequest*,
@@ -349,10 +366,12 @@ class MDSMetaSystemCacheConsistencyTest : public ::testing::Test {
     fs = std::make_unique<MDSMetaSystem>(info, ClientId(),
                                          RPC(server.listen_address()),
                                          trace_manager, compactor);
+    ASSERT_TRUE(fs->executor_.Init());
     ASSERT_TRUE(fs->mds_client_.Init());
   }
 
   void TearDown() override {
+    if (fs) fs->executor_.Stop();
     fs.reset();
     server.Stop(0);
     server.Join();
@@ -366,6 +385,32 @@ class MDSMetaSystemCacheConsistencyTest : public ::testing::Test {
     bool keep_cache = false;
     ASSERT_TRUE(fs->Open(Ctx(), kIno, flags, kFh, &keep_cache).ok());
     chunks = fs->file_session_map_.GetSession(kIno)->GetChunkSet();
+  }
+
+  uint64_t next_fh{kFh};
+  void ExpectOpen(bool expected, int open_flags = O_RDONLY,
+                  bool keep_cache = true) {
+    ASSERT_TRUE(fs->Open(Ctx(), kIno, open_flags, next_fh++, &keep_cache).ok());
+    EXPECT_EQ(keep_cache, expected);
+    chunks = fs->file_session_map_.GetSession(kIno)->GetChunkSet();
+  }
+
+  void DrainOpens() {
+    fs->executor_.Stop();
+    ASSERT_TRUE(fs->executor_.Init());
+  }
+
+  void StopExecutor() { fs->executor_.Stop(); }
+  ModifyTimeMemo& Memo() { return fs->modify_time_memo_; }
+
+  void ExpectForgotten() {
+    Json::Value dump;
+    ASSERT_TRUE(Memo().Dump(dump));
+    for (const auto& item : dump["modify_time_memo"]) {
+      if (item["ino"].asUInt64() == kIno)
+        EXPECT_FALSE(item["has_page_cache_stamp"].asBool());
+    }
+    EXPECT_FALSE(Memo().AdvancePageCacheStamp(kIno, {}, {1, 2, 3}));
   }
 
   void ExpectRead(uint64_t expected_version, const std::vector<uint64_t>& ids,
@@ -725,7 +770,8 @@ TEST_F(MDSMetaSystemCacheConsistencyTest,
 
 TEST_F(MDSMetaSystemCacheConsistencyTest,
        CopyFileRangeTimeoutInvalidatesCaches) {
-  ASSERT_NO_FATAL_FAILURE(Open(O_RDWR));
+  FLAGS_vfs_meta_inode_attr_ttl_s = 60;
+  ASSERT_NO_FATAL_FAILURE(ExpectOpen(false, O_RDWR));
   ExpectRead(1, {1});
   WarmCache();
   ASSERT_TRUE(HasWarmChunk());
@@ -739,6 +785,11 @@ TEST_F(MDSMetaSystemCacheConsistencyTest,
   EXPECT_FALSE(HasWarmChunk());
   EXPECT_FALSE(chunks->Get(0)->IsCompleted());
   EXPECT_EQ(CachedInode(), nullptr);
+  ExpectForgotten();
+  const auto count = mds.open_count.load();
+  StopExecutor();
+  ASSERT_NO_FATAL_FAILURE(ExpectOpen(false, O_RDWR));
+  EXPECT_EQ(mds.open_count.load(), count + 1);
 }
 
 TEST_F(MDSMetaSystemCacheConsistencyTest,
@@ -779,6 +830,7 @@ TEST_F(MDSMetaSystemCacheConsistencyTest,
   mds.delete_target = true;
   mds.SimulateRemoteWrite();
   ASSERT_TRUE(fs->Rename(Ctx(), 1, "other", 1, "target").ok());
+  ExpectForgotten();
   EXPECT_FALSE(HasWarmChunk());
   EXPECT_FALSE(chunks->Get(0)->IsCompleted());
   ExpectRead(2, {2});
@@ -815,6 +867,7 @@ TEST_F(MDSMetaSystemCacheConsistencyTest,
   ASSERT_EQ(tasks.size(), 1u);
   EXPECT_NE(tasks.front()->Epoch(), chunks->Epoch());
   ASSERT_TRUE(tasks.front()->GetStatus().ok());
+  ExpectForgotten();
   EXPECT_FALSE(chunks->Get(0)->IsCompleted());
   ExpectRead(2, {2});
 }
@@ -847,5 +900,222 @@ TEST_F(MDSMetaSystemCacheConsistencyTest,
   read_names(202);
   EXPECT_EQ(CachedInode(), inode);
   EXPECT_FALSE(inode->IsAttrFresh());
+}
+
+TEST_F(MDSMetaSystemCacheConsistencyTest,
+       RepeatedOpenPreservesKeepCacheDespiteMdsOpenVersionBump) {
+  for (int ttl : {0, 60}) {
+    SCOPED_TRACE(ttl);
+    FLAGS_vfs_meta_inode_attr_ttl_s = ttl;
+    Evict();
+    Memo().ForgetPageCacheStamp(kIno);
+    ExpectOpen(false);
+    for (int i = 0; i < 3; ++i) {
+      const auto version = mds.version.load();
+      ExpectOpen(true);
+      if (ttl != 0) DrainOpens();
+      EXPECT_EQ(mds.version.load(), version + 1);
+      ASSERT_NE(CachedInode(), nullptr);
+      EXPECT_EQ(CachedInode()->Snapshot().version, version + 1);
+    }
+  }
+}
+
+TEST_F(MDSMetaSystemCacheConsistencyTest,
+       LookupGetAttrReadDirDoNotAdvancePageCacheStamp) {
+  ExpectOpen(false);
+  auto check_refresh = [&] {
+    ASSERT_NE(CachedInode(), nullptr);
+    EXPECT_EQ(CachedInode()->Snapshot().mtime, mds.mtime.load());
+    ExpectOpen(false);
+    ExpectOpen(true);
+  };
+  mds.SimulateRemoteWrite();
+  ASSERT_TRUE(fs->Lookup(Ctx(), 1, "file", &attr).ok());
+  check_refresh();
+  mds.SimulateRemoteWrite();
+  ASSERT_TRUE(fs->GetAttr(Ctx(), kIno, &attr).ok());
+  check_refresh();
+  mds.SimulateRemoteWrite();
+  bool need_cache = false;
+  ASSERT_TRUE(fs->OpenDir(Ctx(), 1, 300, need_cache).ok());
+  uint32_t count = 0;
+  ASSERT_TRUE(fs->ReadDir(
+                    Ctx(), 1, 300, 0, true,
+                    [](const DirEntry&, uint64_t) { return true; }, count)
+                  .ok());
+  EXPECT_EQ(count, 1);
+  ASSERT_TRUE(fs->ReleaseDir(Ctx(), 1, 300).ok());
+  check_refresh();
+}
+
+TEST_F(MDSMetaSystemCacheConsistencyTest,
+       OpenKeepCacheDetectsBackwardMtimeCtimeChangeAndTruncate) {
+  mds.mtime = 10;
+  ExpectOpen(false);
+  ExpectOpen(true);
+  --mds.mtime;
+  ExpectOpen(false);
+  ExpectOpen(true);
+  ++mds.ctime;
+  ExpectOpen(false);
+  ExpectOpen(true);
+  ++mds.length;
+  ExpectOpen(false);
+  ExpectOpen(true);
+  ExpectOpen(false, O_RDWR | O_TRUNC);
+  ExpectOpen(true);
+}
+
+TEST_F(MDSMetaSystemCacheConsistencyTest, OpenRespectsCallerKeepCacheFalse) {
+  ExpectOpen(false);
+  for (int ttl : {0, 60}) {
+    FLAGS_vfs_meta_inode_attr_ttl_s = ttl;
+    ExpectOpen(false, O_RDONLY, /*keep_cache=*/false);
+    ExpectOpen(true);
+  }
+}
+
+TEST_F(MDSMetaSystemCacheConsistencyTest,
+       OpenSkipsAsyncOpenWhenAttrTtlZeroAndUsesAsyncWhenFresh) {
+  ExpectOpen(false);
+  ASSERT_EQ(mds.open_count.load(), 1);
+  mds.SimulateRemoteWrite();
+  ExpectOpen(false);
+  ASSERT_EQ(mds.open_count.load(), 2);
+  FLAGS_vfs_meta_inode_attr_ttl_s = 60;
+  mds.block_open = true;
+  ExpectOpen(true);
+  mds.open_returned.set_value();
+  StopExecutor();
+  EXPECT_EQ(mds.open_count.load(), 3);
+}
+
+TEST_F(MDSMetaSystemCacheConsistencyTest,
+       LocalWriteFlushPreservesPageCacheStampAcrossReopen) {
+  ExpectOpen(false, O_RDWR);
+  ASSERT_TRUE(fs->Write(Ctx(), kIno, nullptr, 0, 4096, kFh).ok());
+  ASSERT_NO_FATAL_FAILURE(AppendSlice());
+  ASSERT_TRUE(fs->Flush(Ctx(), kIno, kFh).ok());
+  ASSERT_TRUE(fs->Close(Ctx(), kIno, kFh).ok());
+  ExpectOpen(true, O_RDWR);
+  ASSERT_TRUE(fs->Write(Ctx(), kIno, nullptr, 4096, 4096, kFh + 1).ok());
+  ASSERT_TRUE(fs->Flush(Ctx(), kIno, kFh + 1).ok());
+  EXPECT_EQ(mds.length.load(), 8192);
+  ASSERT_TRUE(fs->Close(Ctx(), kIno, kFh + 1).ok());
+  ExpectOpen(true);
+}
+
+TEST_F(MDSMetaSystemCacheConsistencyTest,
+       RemoteWriteNotMaskedByLocalWriteFlushOrSetAttr) {
+  ExpectOpen(false, O_RDWR);
+  for (bool refresh : {false, true}) {
+    SCOPED_TRACE(refresh);
+    mds.SimulateRemoteWrite();
+    if (refresh) {
+      ASSERT_TRUE(fs->GetAttr(Ctx(), kIno, &attr).ok());
+      EXPECT_EQ(attr.version, mds.version.load());
+    }
+    const auto fh = next_fh - 1;
+    ASSERT_TRUE(
+        fs->Write(Ctx(), kIno, nullptr, mds.length.load(), 4096, fh).ok());
+    ASSERT_NO_FATAL_FAILURE(AppendSlice());
+    ASSERT_TRUE(fs->Flush(Ctx(), kIno, fh).ok());
+    ASSERT_TRUE(fs->Close(Ctx(), kIno, fh).ok());
+    ExpectOpen(false, O_RDWR);
+  }
+  mds.SimulateRemoteWrite();
+  ASSERT_TRUE(fs->SetAttr(Ctx(), kIno, kSetAttrMode, Attr{}, &attr).ok());
+  ExpectOpen(false);
+}
+
+TEST_F(MDSMetaSystemCacheConsistencyTest,
+       FallocateCopyFileRangeRollbackAndSetSizeForgetPageCacheStamp) {
+  ExpectOpen(false, O_RDWR);
+  ASSERT_TRUE(fs->Fallocate(Ctx(), kIno, 0, 0, 4096).ok());
+  ExpectForgotten();
+  ExpectOpen(false);
+  uint64_t copied = 0;
+  ASSERT_TRUE(fs->CopyFileRange(Ctx(), 102, 0, kIno, 0, 4096, 0, &copied).ok());
+  ExpectForgotten();
+  ExpectOpen(false);
+  chunks->SetLastWriteLength(0, 8192);
+  mds.length = 8192;
+  ASSERT_TRUE(fs->RollbackFile(Ctx(), kIno, kFh).ok());
+  EXPECT_EQ(mds.length.load(), 4096);
+  ExpectForgotten();
+  ExpectOpen(false);
+  ASSERT_TRUE(fs->SetAttr(Ctx(), kIno, kSetAttrSize, Attr{}, &attr).ok());
+  ExpectForgotten();
+  ExpectOpen(false);
+  mds.delete_target = true;
+  ASSERT_TRUE(fs->Unlink(Ctx(), 1, "file").ok());
+  ExpectForgotten();
+}
+
+TEST_F(MDSMetaSystemCacheConsistencyTest,
+       CommitUncertainNetErrorForgetsPageCacheStamp) {
+  FLAGS_vfs_meta_inode_attr_ttl_s = 60;
+  ExpectOpen(false, O_RDWR);
+  auto check = [&](auto operation) {
+    mds.fail_next_net_error = true;
+    ASSERT_TRUE(operation().IsNetError());
+    ExpectForgotten();
+    EXPECT_EQ(CachedInode(), nullptr);
+    const auto count = mds.open_count.load();
+    ExpectOpen(false, O_RDWR);
+    EXPECT_EQ(mds.open_count.load(), count + 1);
+  };
+  check([&] {
+    bool keep = true;
+    return fs->Open(Ctx(), kIno, O_RDWR | O_TRUNC, next_fh++, &keep);
+  });
+  check([&] { return fs->SetAttr(Ctx(), kIno, kSetAttrSize, Attr{}, &attr); });
+  check([&] { return fs->Fallocate(Ctx(), kIno, 0, 0, 4096); });
+  check([&] {
+    uint64_t copied = 0;
+    return fs->CopyFileRange(Ctx(), 102, 0, kIno, 0, 4096, 0, &copied);
+  });
+  chunks->SetLastWriteLength(0, 8192);
+  check([&] { return fs->RollbackFile(Ctx(), kIno, kFh); });
+}
+
+TEST_F(MDSMetaSystemCacheConsistencyTest,
+       ModifyTimeMemoDumpLoadCleanExpiredAndLegacyFallback) {
+  FLAGS_vfs_meta_clean_threshold_count = 1;
+  const PageCacheStamp stamp{11, 12, 13};
+  auto& memo = Memo();
+  memo.UpdatePageCacheStamp(kIno, stamp);
+  Json::Value dump;
+  ASSERT_TRUE(memo.Dump(dump));
+  auto& item = dump["modify_time_memo"][0];
+  EXPECT_EQ(item["page_cache_stamp"]["mtime"].asUInt64(), stamp.mtime);
+  EXPECT_EQ(item["page_cache_stamp"]["ctime"].asUInt64(), stamp.ctime);
+  EXPECT_EQ(item["page_cache_stamp"]["length"].asUInt64(), stamp.length);
+  ASSERT_GT(item["last_stamp_active_time_ns"].asUInt64(), 0);
+  memo.ForgetPageCacheStamp(kIno);
+  ASSERT_EQ(memo.Size(), 0);
+  ASSERT_TRUE(memo.Load(dump));
+  Json::Value restored;
+  ASSERT_TRUE(memo.Dump(restored));
+  EXPECT_EQ(restored, dump);
+  memo.CleanExpired(utils::Timestamp() - 60);
+  EXPECT_EQ(memo.Size(), 1);
+  memo.CleanExpired(utils::Timestamp() + 60);
+  EXPECT_EQ(memo.Size(), 0);
+  item.removeMember("last_stamp_active_time_ns");
+  ASSERT_TRUE(memo.Load(dump));
+  memo.CleanExpired(utils::Timestamp() - 60);
+  EXPECT_TRUE(memo.CheckAndUpdatePageCacheStamp(kIno, stamp, false));
+  memo.ForgetPageCacheStamp(kIno);
+  item.removeMember("page_cache_stamp");
+  item.removeMember("has_page_cache_stamp");
+  item["kernel_mtime"] = 11;
+  ASSERT_TRUE(memo.Load(dump));
+  EXPECT_EQ(memo.Size(), 0);
+  item["modify_time_ns"] = 42;
+  ASSERT_TRUE(memo.Load(dump));
+  EXPECT_EQ(memo.Get(kIno), 42);
+  ExpectForgotten();
 }
 }  // namespace dingofs::client::vfs::meta

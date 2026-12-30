@@ -890,18 +890,28 @@ static bool RenderModifyTimeMemoPage(const Json::Value& json_value,
   os << "<tr>";
   os << "<th>Ino</th>";
   os << "<th>Modify Time</th>";
-  os << "<th>Kernel Mtime</th>";
+  os << "<th>Page Cache Stamp</th>";
+  os << "<th>Stamp Active Time</th>";
   os << "</tr>";
 
   for (const auto& item : items) {
     Ino ino = item["ino"].asUInt64();
     uint64_t modify_time_ns = item["modify_time_ns"].asUInt64();
-    uint64_t kernel_mtime = item["kernel_mtime"].asUInt64();
+    const auto& stamp = item["page_cache_stamp"];
 
     os << "<tr>";
     os << "<td>" << ino << "</td>";
     os << "<td>" << utils::FormatNsTime(modify_time_ns) << "</td>";
-    os << "<td>" << utils::FormatNsTime(kernel_mtime) << "</td>";
+    if (item["has_page_cache_stamp"].asBool() && stamp.isObject()) {
+      os << fmt::format(
+          "<td>mtime={} ctime={} len={}</td><td>{}</td>",
+          utils::FormatNsTime(stamp["mtime"].asUInt64()),
+          utils::FormatNsTime(stamp["ctime"].asUInt64()),
+          stamp["length"].asUInt64(),
+          utils::FormatNsTime(item["last_stamp_active_time_ns"].asUInt64()));
+    } else {
+      os << "<td>-</td><td>-</td>";
+    }
     os << "</tr>";
   }
   os << "</table>\n";
