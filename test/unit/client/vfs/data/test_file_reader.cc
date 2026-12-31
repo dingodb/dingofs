@@ -624,9 +624,10 @@ struct RemoteFile {
   explicit RemoteFile(Attr attr) : attr_(std::move(attr)) {}
 
   void Update(uint64_t version, char value, uint64_t length = kFileSize,
-              uint64_t mtime = 1, uint64_t ctime = 1) {
+              uint64_t mtime = 1, uint64_t ctime = 1, uint64_t atime = 1) {
     std::scoped_lock lock(mu_);
     attr_.version = version;
+    attr_.atime = atime;
     attr_.mtime = mtime;
     attr_.ctime = ctime;
     attr_.length = length;
@@ -898,6 +899,35 @@ TEST_F(FileReaderTest, VersionChangeDetachesCacheEvenWithUnchangedMtime) {
   CheckRead(r, kV2, 4096, 4096);
   file->Update(3, kV1, kFileSize, 1, 2);
   CheckRead(r, kV1, 4096, 4096);
+}
+
+TEST_F(FileReaderTest, AtimeOnlyVersionBumpPreservesReadahead) {
+  auto file = InstallRemoteFile();
+  auto* r = MakeOpenReader();
+  auto cleanup = MakeScopedCleanup([&] { CloseAndRelease(r); });
+  CheckRead(r, kV1, kPrefix);
+  ASSERT_TRUE(FileReaderTestPeer::WaitForRequest(r, kPrefix,
+                                                 ReadRequestState::kReady, 0));
+  const int ranges = file->ranges.load();
+  const int slices = file->slices->load();
+
+  // Simulate peer read-only opens bumping version and atime without content
+  // mutation, plus equal-version atime updates on local filesystems.
+  file->Update(1, kV2, kFileSize, 1, 1, 2);
+  CheckRead(r, kV1, kFileSize);
+  file->Update(2, kV2, kFileSize, 1, 1, 3);
+  CheckRead(r, kV1, kFileSize);
+  file->Update(3, kV2, kFileSize, 1, 1, 4);
+  CheckRead(r, kV1, kFileSize);
+  EXPECT_EQ(file->ranges.load(), ranges);
+  EXPECT_EQ(file->slices->load(), slices);
+
+  // A subsequent version bump without atime change (e.g. clock-skewed
+  // same-length overwrite) still detaches the cached readahead.
+  file->Update(4, kV2, kFileSize, 1, 1, 4);
+  CheckRead(r, kV2, kFileSize);
+  EXPECT_GT(file->ranges.load(), ranges);
+  EXPECT_GT(file->slices->load(), slices);
 }
 
 TEST_F(FileReaderTest, DisjointForegroundReadDoesNotStarveOnAttrUpdates) {

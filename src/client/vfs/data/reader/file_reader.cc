@@ -258,6 +258,7 @@ void FileReader::ShrinkIfOpen() {
 
 void FileReader::ReconcileAttrLocked(Attr* attr) {
   const AttrBaseline current{.version = attr->version,
+                             .atime = attr->atime,
                              .mtime = attr->mtime,
                              .ctime = attr->ctime,
                              .length = attr->length};
@@ -272,14 +273,25 @@ void FileReader::ReconcileAttrLocked(Attr* attr) {
     attr->mtime = attr_baseline_->mtime;
     return;
   }
-  if (current == *attr_baseline_) return;
+
+  const bool same_content = current.mtime == attr_baseline_->mtime &&
+                            current.ctime == attr_baseline_->ctime &&
+                            current.length == attr_baseline_->length;
+  // Non-truncating Open / CopyFileRange(src) advance version and atime without
+  // mutating file data; local filesystems may also bump atime at equal version.
+  if (same_content && (current.version == attr_baseline_->version ||
+                       current.atime != attr_baseline_->atime)) {
+    attr_baseline_ = current;
+    return;
+  }
 
   VLOG(4) << fmt::format(
-      "{} detaching reads (ver, mtime, ctime, len) "
-      "({}, {}, {}, {}) -> ({}, {}, {}, {})",
-      uuid_, attr_baseline_->version, attr_baseline_->mtime,
-      attr_baseline_->ctime, attr_baseline_->length, current.version,
-      current.mtime, current.ctime, current.length);
+      "{} detaching reads (ver, atime, mtime, ctime, len) "
+      "({}, {}, {}, {}, {}) -> ({}, {}, {}, {}, {})",
+      uuid_, attr_baseline_->version, attr_baseline_->atime,
+      attr_baseline_->mtime, attr_baseline_->ctime, attr_baseline_->length,
+      current.version, current.atime, current.mtime, current.ctime,
+      current.length);
   attr_baseline_ = current;
   DetachAllRequestsLocked();
 }
