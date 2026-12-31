@@ -174,10 +174,17 @@ Future<Status> ObjectStorage::GetOnce(uint64_t fs_id, const std::string& key,
   context->offset = static_cast<off_t>(offset);
   context->len = length;
   context->buf = buffer;
-  return SubmitAsync(fs_id, std::move(context),
-                     [](auto* accesser, const auto& ctx) {
-                       accesser->AsyncGet(ctx->origin_key, ctx);
-                     });
+  const Status status =
+      co_await SubmitAsync(fs_id, context, [](auto* accesser, const auto& ctx) {
+        accesser->AsyncGet(ctx->origin_key, ctx);
+      });
+  // A truncated object reads back short: the tail of `buffer` is stale.
+  if (status.ok() && context->actual_len != length) {
+    co_return Status::EndOfFile("short read " +
+                                std::to_string(context->actual_len) + "/" +
+                                std::to_string(length));
+  }
+  co_return status;
 }
 
 template <typename Context, typename Submit>
@@ -218,7 +225,8 @@ blockaccess::PutPayload ObjectStorage::PayloadOf(BufferViews block) {
 }
 
 bool ObjectStorage::IsRetriable(const Status& status) {
-  return !status.IsNotFound() && !status.IsNotSupport() && !status.IsAbort();
+  return !status.IsNotFound() && !status.IsNotSupport() && !status.IsAbort() &&
+         !status.IsEndOfFile();
 }
 
 uint64_t ObjectStorage::PutBackoffMs(uint32_t tried) {

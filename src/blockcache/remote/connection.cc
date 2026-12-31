@@ -18,10 +18,13 @@
 
 #include <gflags/gflags.h>
 #include <glog/logging.h>
+#include <sched.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <ostream>
+#include <string>
 #include <utility>
 
 #include "blockcache/common/route.h"
@@ -34,6 +37,10 @@
 
 namespace dingofs {
 namespace blockcache {
+
+// A node runs no more shards than a cpu set holds cpus. A reply above it is
+// broken, and would size this shard's connections to the node.
+static constexpr uint32_t kMaxRemoteShards = CPU_SETSIZE;
 
 thread_local unsigned tls_open_connections = 0;
 
@@ -102,6 +109,12 @@ Future<Status> NodeProber::GetNodeInfo() {
   status = ToStatus(response.status());
   if (!status.ok()) {
     co_return status;
+  }
+
+  if (response.shards() > kMaxRemoteShards) {
+    co_return Status::Internal(
+        "cache node reports " + std::to_string(response.shards()) +
+        " shards, more than " + std::to_string(kMaxRemoteShards));
   }
 
   remote_shard_count_ = std::max(1U, response.shards());

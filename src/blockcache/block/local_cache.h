@@ -49,6 +49,8 @@ class LocalCache final : public BlockCache {
   Future<CacheStats> GetStats() override;
 
  private:
+  friend class LocalCacheTest;
+
   Future<Status> GetPart(BlockHandle handle, uint64_t offset, uint32_t length,
                          char* buffer);
   Future<Status> GetWhole(BlockHandle handle, uint64_t offset, uint32_t length,

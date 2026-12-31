@@ -87,6 +87,8 @@ Future<> Channel::Shutdown() {
 
   const bool at_rest = co_await conn_->Shutdown();
   CHECK(at_rest) << "a channel still lends out a receive slot after shutdown";
+  // The calls the connection's failure woke may not have resumed yet.
+  co_await gate_.Close();
   conn_.reset();
   dialer_.reset();
 
@@ -95,7 +97,8 @@ Future<> Channel::Shutdown() {
 }
 
 Future<Status> Channel::CallMethod(blockcache::Call call) {
-  if (conn_ == nullptr || !conn_->Alive()) {
+  Gate::Holder holder(gate_);
+  if (!holder.ok() || conn_ == nullptr || !conn_->Alive()) {
     co_return ToStatus(ENOTCONN, "send a request: connection is down");
   }
 
@@ -234,9 +237,6 @@ Status Channel::OnMessageReceived(ReceiveBuffer* buffer,
   switch (message.type()) {
     case MessageType::kResponse:
       OnResponseReceived(message);
-      break;
-    case MessageType::kRequest:
-      CHECK(false) << "a request arrived at the dialing end";
       break;
     default:
       LOG(ERROR) << "Fail to dispatch rdma message: unexpected type="

@@ -50,6 +50,7 @@
 #include "blockcache/net/service.h"
 #include "common/options/cache.h"
 #include "test/unit/blockcache/base/runtime.h"
+#include "test/unit/blockcache/infiniband/rdma.h"
 
 namespace dingofs {
 namespace blockcache {
@@ -58,26 +59,6 @@ namespace infiniband {
 namespace test {
 
 constexpr unsigned kShard = 0;
-
-// The first rdma device with an active port, "" if none.
-const std::string& OpenRdmaDevice() {
-  static const std::string device = [] {
-    std::string found;
-    int num = 0;
-    ibv_device** devices = ibv_get_device_list(&num);
-    for (int i = 0; i < num && found.empty(); ++i) {
-      const char* name = ibv_get_device_name(devices[i]);
-      if (Device::Open(name).ok()) {
-        found = name;
-      }
-    }
-    if (devices != nullptr) {
-      ibv_free_device_list(devices);
-    }
-    return found;
-  }();
-  return device;
-}
 
 // What a dialing end over `qps` sends in its handshake.
 HandshakeMsg GetHandshakeMsg(const Device& device, const QueuePairGroup& qps) {

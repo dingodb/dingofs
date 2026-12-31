@@ -16,7 +16,10 @@
 
 #include "blockcache/store/local_filesystem.h"
 
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -132,14 +135,34 @@ Future<Status> LocalFileSystem::WriteFile(File* file, BufferViews block,
   }
 
   struct iovec iov[kMaxBufferViews];
-  for (size_t i = 0; i < block.size(); ++i) {
-    iov[i] = {.iov_base = block[i].data, .iov_len = block[i].size};
+  unsigned n = 0;
+  std::unique_ptr<char, decltype(&std::free)> tail(nullptr, &std::free);
+  if (direct) {
+    // O_DIRECT writes whole pages: the last, partial one goes out of a zeroed
+    // page, so the bytes past the block in its buffer never reach the disk
+    const uint64_t head = AlignDown<uint64_t>(total, kIoAlign);
+    if (head > 0) {
+      iov[n++] = {.iov_base = block[0].data, .iov_len = head};
+    }
+    if (head < total) {
+      tail.reset(AlignedAlloc(kIoAlign));
+      if (tail == nullptr) {
+        co_return Status::OutOfMemory("no memory for the last page");
+      }
+      std::memset(tail.get(), 0, kIoAlign);
+      std::memcpy(tail.get(), static_cast<char*>(block[0].data) + head,
+                  total - head);
+      iov[n++] = {.iov_base = tail.get(), .iov_len = kIoAlign};
+    }
+  } else {
+    for (const BufferView& view : block) {
+      iov[n++] = {.iov_base = view.data, .iov_len = view.size};
+    }
   }
 
-  const auto n = static_cast<unsigned>(block.size());
   StatusOr<size_t> nwritten(0);
   if (n == 1) {
-    nwritten = co_await file->Write(0, block[0].data, length);
+    nwritten = co_await file->Write(0, iov[0].iov_base, length);
   } else {
     nwritten = co_await file->Writev(0, iov, n, length);
   }

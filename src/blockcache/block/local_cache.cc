@@ -118,6 +118,14 @@ Future<Status> LocalCache::Get(BlockHandle handle, uint64_t offset,
     co_return status;
   }
 
+  // A cache node reads whole pages (CacheService::Get), which may run past
+  // the block's end: the storage has nothing there.
+  if (offset >= handle.size) {
+    co_return Status::InvalidParam("read past the end of the block");
+  }
+  length =
+      static_cast<uint32_t>(std::min<uint64_t>(length, handle.size - offset));
+
   if (length < FLAGS_max_range_size_kb * 1024 && length < handle.size) {
     co_return co_await GetPart(handle, offset, length, buffer);
   }
