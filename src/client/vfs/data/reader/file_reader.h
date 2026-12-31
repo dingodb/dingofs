@@ -82,14 +82,10 @@ class FileReader {
 
   struct AttrBaseline {
     uint64_t version{0};
+    uint64_t atime{0};
     uint64_t mtime{0};
     uint64_t ctime{0};
     uint64_t length{0};
-
-    bool operator==(const AttrBaseline& other) const {
-      return version == other.version && mtime == other.mtime &&
-             ctime == other.ctime && length == other.length;
-    }
   };
 
   // Caller must hold mutex_.
