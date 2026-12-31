@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <gflags/gflags.h>
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -21,11 +22,14 @@
 #include <vector>
 
 #include "client/vfs/metasystem/mds/chunk.h"
+#include "common/options/client.h"
 
 namespace dingofs {
 namespace client {
 namespace vfs {
 namespace meta {
+DECLARE_uint32(vfs_meta_chunk_fresh_time_s);
+
 namespace test {
 
 using namespace std::chrono_literals;
@@ -46,6 +50,92 @@ TEST(ReadChunkCacheTest, DeleteByInoRemovesOnlyTargetInode) {
   EXPECT_FALSE(cache.Get(1, 0, out));
   EXPECT_FALSE(cache.Get(1, 1, out));
   EXPECT_TRUE(cache.Get(2, 0, out));
+}
+
+TEST(ReadChunkCacheTest, ZeroFreshTimeNeverHitsWithinSameSecond) {
+  gflags::FlagSaver flags;
+  FLAGS_vfs_meta_chunk_fresh_time_s = 0;
+  ReadChunkCache cache;
+  ChunkEntry chunk;
+  cache.Put(1, chunk);
+  EXPECT_FALSE(cache.Get(1, 0, chunk));
+}
+
+TEST(ReadChunkCacheTest, DeleteByInoMultipleChunksAndSizeAccurate) {
+  gflags::FlagSaver flags;
+  FLAGS_vfs_meta_clean_threshold_count = 0;
+  ReadChunkCache cache;
+  ChunkEntry chunk;
+  cache.DeleteByIno(1);
+  EXPECT_EQ(cache.Size(), 0u);
+  for (uint32_t index : {0, 1, 2}) {
+    chunk.set_index(index);
+    cache.Put(1, chunk);
+  }
+  cache.Put(1, chunk);
+  cache.Put(65, chunk);
+  EXPECT_EQ(cache.Size(), 4u);
+  cache.Delete(1, 1);
+  cache.Delete(1, 1);
+  EXPECT_EQ(cache.Size(), 3u);
+  cache.DeleteByIno(1);
+  EXPECT_EQ(cache.Size(), 1u);
+  cache.DeleteByIno(65);
+  cache.DeleteByIno(65);
+  EXPECT_EQ(cache.Size(), 0u);
+  cache.Put(1, chunk);
+  cache.CleanExpired(UINT64_MAX);
+  EXPECT_EQ(cache.Size(), 0u);
+}
+
+TEST(ChunkSetTest, MarkCommitedInvalidatesOnlyOnVersionJump) {
+  auto set = ChunkSet::New(100, 1 << 20);
+  for (uint32_t version : {2u, 3u}) {
+    ChunkEntry entry;
+    entry.set_index(version);
+    entry.set_version(1);
+    set->Put(entry, "test");
+    auto chunk = set->Get(version);
+    ASSERT_NE(chunk, nullptr);
+    ASSERT_TRUE(chunk->IsCompleted());
+    chunk->MarkCommited(version);
+    EXPECT_EQ(chunk->IsCompleted(), version == 2u);
+  }
+}
+
+TEST(ChunkSetTest, InvalidateReadCacheSkipsWhenUncommittedSlicesExist) {
+  auto set = ChunkSet::New(100, 1 << 20);
+  ChunkEntry entry;
+  entry.set_version(1);
+  set->Put(entry, "test");
+  auto chunk0 = set->Get(0);
+  entry.set_index(1);
+  set->Put(entry, "test");
+  auto chunk = set->Get(1);
+  ASSERT_NE(chunk0, nullptr);
+  ASSERT_TRUE(chunk0->IsCompleted());
+  ASSERT_NE(chunk, nullptr);
+  set->Append(1,
+              {Slice{.id = 1, .size = 4096, .off = 0, .len = 4096, .pos = 0}});
+  ASSERT_TRUE(set->HasStage());
+  set->InvalidateReadCache(true);
+  EXPECT_FALSE(chunk0->IsCompleted());
+  EXPECT_TRUE(chunk->IsCompleted());
+  EXPECT_TRUE(chunk->HasStage());
+
+  set->TryCommitSlice(true);
+  auto tasks = set->ListCommitTask();
+  ASSERT_EQ(tasks.size(), 1u);
+  ASSERT_TRUE(set->HasCommitting());
+  set->InvalidateReadCache(true);
+  EXPECT_TRUE(chunk->IsCompleted());
+
+  entry.set_version(2);
+  entry.set_just_descriptor(true);
+  ASSERT_TRUE(set->FinishCommitTask(tasks.front(), {entry}).ok());
+  tasks.front()->SetDone(Status::OK());
+  set->InvalidateReadCache(true);
+  EXPECT_FALSE(chunk->IsCompleted());
 }
 
 TEST(ChunkSetTest, FlushGuardDefersConcurrentWrites) {

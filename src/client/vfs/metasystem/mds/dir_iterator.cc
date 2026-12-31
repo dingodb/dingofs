@@ -141,8 +141,10 @@ Status DirIterator::Fetch(ContextSPtr& ctx) {
       ino_, fh_, offset_, last_name_, entries_.size(), dentries.size());
 
   // update inode cache
-  for (const auto& dentry : dentries) {
-    inode_cache_.Put(dentry.ino, dentry.attr_entry);
+  if (with_attr_) {
+    for (const auto& dentry : dentries) {
+      inode_cache_.Put(dentry.ino, dentry.attr_entry);
+    }
   }
 
   is_fetch_ = true;

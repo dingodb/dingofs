@@ -178,6 +178,9 @@ void Chunk::MarkCommited(uint64_t version) {
     return;
   }
 
+  if (version != commited_version_ + 1) {
+    is_completed_ = false;
+  }
   commited_version_ = version;
 
   commited_slices_.insert(commited_slices_.end(), commiting_slices_.begin(),
@@ -429,16 +432,20 @@ void ChunkSet::Put(const std::vector<ChunkEntry>& chunks, const char* reason) {
   }
 }
 
-void ChunkSet::InvalidateReadCache() {
+void ChunkSet::InvalidateReadCache(bool skip_if_uncommitted) {
   utils::ReadLockGuard guard(lock_);
 
-  for (auto& [index, chunk] : chunk_map_) {
+  size_t invalidated_count = 0;
+  for (const auto& [index, chunk] : chunk_map_) {
+    if (skip_if_uncommitted && (HasSpecificChunkCommitTaskUnlock(index) ||
+                                chunk->HasStage() || chunk->HasCommitting()))
+      continue;
     chunk->SetNotCompleted();
+    ++invalidated_count;
   }
-
   LOG_DEBUG << fmt::format(
-      "[meta.chunkset.{}] invalidate read cache, chunk_num({}).", ino_,
-      chunk_map_.size());
+      "[meta.chunkset.{}] invalidate read cache, chunk_num({}/{}).", ino_,
+      invalidated_count, chunk_map_.size());
 }
 
 size_t ChunkSet::GetChunkSize() const {
@@ -763,7 +770,9 @@ void ReadChunkCache::Put(Ino ino, const ChunkEntry& chunk) {
   shard_map_.withWLock(
       [&](Map& map) {
         auto [it, inserted] = map.try_emplace(key, Value(chunk));
-        if (!inserted) {
+        if (inserted) {
+          entry_count_.fetch_add(1, std::memory_order_release);
+        } else {
           it->second.chunk = chunk;
           it->second.last_fresh_s = utils::Timestamp();
         }
@@ -776,19 +785,26 @@ void ReadChunkCache::Put(Ino ino, const ChunkEntry& chunk) {
 void ReadChunkCache::Delete(Ino ino, uint32_t chunk_index) {
   Key key{ino, chunk_index};
 
-  shard_map_.withWLock([&](Map& map) { map.erase(key); }, ino);
+  shard_map_.withWLock(
+      [&](Map& map) {
+        if (map.erase(key))
+          entry_count_.fetch_sub(1, std::memory_order_acq_rel);
+      },
+      ino);
 }
 
 void ReadChunkCache::DeleteByIno(Ino ino) {
+  if (entry_count_.load(std::memory_order_acquire) == 0) return;
   shard_map_.withWLock(
       [&](Map& map) {
-        for (auto it = map.begin(); it != map.end();) {
-          if (it->first.ino == ino) {
-            map.erase(it++);
-          } else {
-            ++it;
-          }
+        size_t erased = 0;
+        auto it = map.lower_bound(Key{ino, 0});
+        while (it != map.end() && it->first.ino == ino) {
+          it = map.erase(it);
+          ++erased;
         }
+        if (erased > 0)
+          entry_count_.fetch_sub(erased, std::memory_order_acq_rel);
       },
       ino);
 }
@@ -802,7 +818,7 @@ bool ReadChunkCache::Get(Ino ino, uint32_t chunk_index, ChunkEntry& chunk) {
       [&](const Map& map) {
         auto it = map.find(key);
         if (it != map.end() &&
-            it->second.last_fresh_s + FLAGS_vfs_meta_chunk_fresh_time_s >=
+            it->second.last_fresh_s + FLAGS_vfs_meta_chunk_fresh_time_s >
                 now_s) {
           chunk = it->second.chunk;
           found = true;
@@ -819,8 +835,8 @@ void ReadChunkCache::CleanExpired(uint64_t expire_s) {
   shard_map_.iterateWLock([&](Map& map) {
     for (auto it = map.begin(); it != map.end();) {
       if (it->second.last_fresh_s < expire_s) {
-        auto temp = it++;
-        map.erase(temp);
+        it = map.erase(it);
+        entry_count_.fetch_sub(1, std::memory_order_acq_rel);
         clean_count_ << 1;
 
       } else {
@@ -831,9 +847,7 @@ void ReadChunkCache::CleanExpired(uint64_t expire_s) {
 }
 
 size_t ReadChunkCache::Size() {
-  size_t size = 0;
-  shard_map_.iterate([&size](Map& map) { size += map.size(); });
-  return size;
+  return entry_count_.load(std::memory_order_relaxed);
 }
 
 size_t ReadChunkCache::Bytes() {

@@ -30,6 +30,21 @@ namespace client {
 namespace vfs {
 namespace meta {
 
+// MDS bumps version even on read-only opens.
+struct PageCacheStamp {
+  uint64_t mtime{0};
+  uint64_t ctime{0};
+  uint64_t length{0};
+
+  bool operator==(const PageCacheStamp& other) const {
+    return mtime == other.mtime && ctime == other.ctime &&
+           length == other.length;
+  }
+  bool operator!=(const PageCacheStamp& other) const {
+    return !(*this == other);
+  }
+};
+
 class ModifyTimeMemo {
  public:
   ModifyTimeMemo() = default;
@@ -41,8 +56,12 @@ class ModifyTimeMemo {
   uint64_t Get(Ino ino);
   bool ModifiedSince(Ino ino, uint64_t timestamp);
 
-  void UpdateKernelMtime(Ino ino, uint64_t mtime);
-  uint64_t GetKernelMtime(Ino ino);
+  void UpdatePageCacheStamp(Ino ino, const PageCacheStamp& stamp);
+  bool AdvancePageCacheStamp(Ino ino, const PageCacheStamp& expected,
+                             const PageCacheStamp& next);
+  bool CheckAndUpdatePageCacheStamp(Ino ino, const PageCacheStamp& current,
+                                    bool force_invalidate);
+  void ForgetPageCacheStamp(Ino ino);
 
   size_t Size();
   size_t Bytes();
@@ -56,9 +75,10 @@ class ModifyTimeMemo {
 
   struct Entry {
     uint64_t last_modify_time_ns{0};
-    uint64_t kernel_mtime{0};
+    bool has_page_cache_stamp{false};
+    PageCacheStamp page_cache_stamp;
+    uint64_t last_stamp_active_time_ns{0};
   };
-  // ino -> modify time ns
   using Map = absl::flat_hash_map<Ino, Entry>;
 
   constexpr static size_t kShardNum = 128;

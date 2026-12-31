@@ -193,6 +193,7 @@ class MDSMetaSystem : public vfs::MetaSystem {
  private:
   friend class OpenTask;
   friend class MDSMetaSystemTestPeer;
+  friend class MDSMetaSystemCacheConsistencyTest;
 
   MDSClient& GetMDSClient() { return mds_client_; }
   ChunkMemo& GetChunkMemo() { return chunk_memo_; }
@@ -218,7 +219,9 @@ class MDSMetaSystem : public vfs::MetaSystem {
 
   // inode cache
   Status FetchInode(ContextSPtr& ctx, Ino ino, InodeSPtr& inode);
-  InodeSPtr PutInodeToCache(const AttrEntry& attr_entry);
+  InodeCache::PutResult PutInodeToCacheWithResult(const AttrEntry& attr_entry,
+                                                  bool notify = true);
+  InodeSPtr PutInodeToCache(const AttrEntry& attr_entry, bool notify = true);
   void DeleteInodeFromCache(Ino ino) { inode_cache_.Delete(ino); }
   InodeSPtr GetInodeFromCache(Ino ino) { return inode_cache_.Get(ino); }
   InodeSPtr GetInode(FileSessionSPtr& file_session, const std::string& reason);
@@ -259,7 +262,7 @@ class MDSMetaSystem : public vfs::MetaSystem {
   // length: durable file length, becomes the new flush checkpoint
   void ResetFileChunkSet(Ino ino, uint64_t length, const std::string& reason);
   // invalidate file session's read cache, called when mtime changed
-  void InvalidateFileSessionReadCache(Ino ino);
+  void InvalidateFileSessionReadCache(Ino ino, bool skip_if_uncommitted = true);
 
   Status DoOpen(ContextSPtr& ctx, Ino ino, int flags, uint64_t fh,
                 FileSessionSPtr file_session, bool is_async);

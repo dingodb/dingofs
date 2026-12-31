@@ -72,7 +72,7 @@ class FileSession {
   bool HasWriter();
   bool HasMultipleWriters();
 
-  void InvalidateReadCache(bool just_readonly);
+  void InvalidateReadCache(bool skip_if_uncommitted);
 
   size_t Size();
   size_t Bytes();
@@ -86,8 +86,6 @@ class FileSession {
 
   uint32_t IncRef() { return ref_count_.fetch_add(1) + 1; }
   uint32_t DecRef() { return ref_count_.fetch_sub(1) - 1; }
-
-  bool IsAllReadOnly();
 
   Ino ino_;
 
