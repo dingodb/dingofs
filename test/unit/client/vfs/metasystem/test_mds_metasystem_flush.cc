@@ -29,6 +29,7 @@
 #include "client/vfs/metasystem/mds/metasystem.h"
 #include "common/trace/context.h"
 #include "common/trace/trace_manager.h"
+#include "test/unit/blockcache/base/mock_mds_server.h"
 #include "test/unit/client/vfs/mock/mock_compactor.h"
 
 namespace dingofs {
@@ -40,6 +41,25 @@ class MDSMetaSystemTestPeer {
  public:
   static bool InitMdsClient(MDSMetaSystem& metasystem) {
     return metasystem.mds_client_.Init();
+  }
+
+  static DirIteratorSPtr OpenDirIterator(MDSMetaSystem& metasystem, Ino ino,
+                                         uint64_t fh) {
+    auto iterator = DirIterator::New(metasystem.mds_client_,
+                                     metasystem.inode_cache_, ino, fh);
+    metasystem.dir_iterator_manager_.PutWithFunc(ino, fh, iterator,
+                                                 [](const auto&) {});
+    return iterator;
+  }
+
+  static void PutDentry(MDSMetaSystem& metasystem, Ino parent,
+                        const std::string& name, Ino ino) {
+    metasystem.PutDentryToCache(parent, name, ino);
+  }
+
+  static Ino GetDentry(MDSMetaSystem& metasystem, Ino parent,
+                       const std::string& name) {
+    return metasystem.GetDentryFromCache(parent, name);
   }
 
   // What Open() leaves behind for a cached inode.
@@ -446,6 +466,57 @@ TEST_F(MDSMetaSystemRollbackTest, PartialCommitShrinksToLastFlush) {
 
   EXPECT_EQ(fake_mds->Length(), 4096u);
   EXPECT_EQ(VisibleLength(), 4096u);
+}
+
+TEST(MDSMetaSystemLookupTest, MissingNameIsDroppedFromCaches) {
+  ::dingofs::blockcache::MockMDSServer server;
+  ASSERT_NO_FATAL_FAILURE(server.Start());
+  server.ServeMDSList({server.Entry(1001)});
+
+  auto fs_info = NewFsInfo();
+  auto* policy = fs_info.mutable_partition_policy();
+  policy->set_type(pb::mds::PartitionType::MONOLITHIC_PARTITION);
+  policy->mutable_mono()->set_mds_id(1001);
+
+  TraceManager trace_manager;
+  ::dingofs::client::vfs::test::MockCompactor compactor;
+  MDSMetaSystem metasystem(fs_info, ClientId(),
+                           RPC(StrToEndpoint("127.0.0.1", server.port())),
+                           trace_manager, compactor);
+  ASSERT_TRUE(MDSMetaSystemTestPeer::InitMdsClient(metasystem));
+
+  using ::testing::_;
+  EXPECT_CALL(server.service(), ReadDir(_, _, _, _))
+      .WillOnce([](auto*, const auto*, pb::mds::ReadDirResponse* response,
+                   auto* done) {
+        brpc::ClosureGuard done_guard(done);
+        for (const auto& [name, ino] :
+             {std::pair{"file", 100}, std::pair{"other", 102}}) {
+          auto* entry = response->add_entries();
+          entry->set_name(name);
+          entry->set_ino(ino);
+          entry->mutable_inode()->set_ino(ino);
+        }
+      });
+  EXPECT_CALL(server.service(), Lookup(_, _, _, _))
+      .WillOnce(::dingofs::blockcache::Reply(pb::error::ENOT_FOUND));
+
+  constexpr Ino kParent = 1;
+  auto ctx = std::make_shared<Context>("lookup_missing_test");
+  auto iterator =
+      MDSMetaSystemTestPeer::OpenDirIterator(metasystem, kParent, 200);
+  DirEntry entry;
+  ASSERT_TRUE(iterator->GetValue(ctx, 0, false, entry).ok());
+  ASSERT_EQ(entry.name, "file");
+
+  // no cached inode for this ino, so Lookup() has to ask the mds
+  MDSMetaSystemTestPeer::PutDentry(metasystem, kParent, "file", 999);
+  Attr attr;
+  EXPECT_TRUE(metasystem.Lookup(ctx, kParent, "file", &attr).IsNotExist());
+
+  EXPECT_EQ(MDSMetaSystemTestPeer::GetDentry(metasystem, kParent, "file"), 0);
+  ASSERT_TRUE(iterator->GetValue(ctx, 0, false, entry).ok());
+  EXPECT_EQ(entry.name, "other");
 }
 
 }  // namespace test

@@ -554,6 +554,8 @@ Status MDSMetaSystem::Lookup(ContextSPtr ctx, Ino parent,
     Status status = mds_client_.Lookup(ctx, parent, name, attr_entry);
     if (!status.ok()) {
       if (status.Errno() == pb::error::ENOT_FOUND) {
+        DeleteDentryFromCache(parent, name);
+        dir_iterator_manager_.DeleteEntry(parent, name);
         return Status::NotExist("not found dentry");
       }
       return status;

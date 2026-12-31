@@ -42,7 +42,7 @@
 namespace dingofs {
 namespace blockcache {
 
-// The mds rpcs MDSClientImpl uses; every action must run `done`.
+// The mds rpcs the mds clients under test use; every action must run `done`.
 class MockMDSService : public pb::mds::MDSService {
  public:
   MockMDSService() = default;
@@ -88,6 +88,18 @@ class MockMDSService : public pb::mds::MDSService {
               (google::protobuf::RpcController * controller,
                const pb::mds::ListMembersRequest* request,
                pb::mds::ListMembersResponse* response,
+               google::protobuf::Closure* done),
+              (override));
+  MOCK_METHOD(void, ReadDir,
+              (google::protobuf::RpcController * controller,
+               const pb::mds::ReadDirRequest* request,
+               pb::mds::ReadDirResponse* response,
+               google::protobuf::Closure* done),
+              (override));
+  MOCK_METHOD(void, Lookup,
+              (google::protobuf::RpcController * controller,
+               const pb::mds::LookupRequest* request,
+               pb::mds::LookupResponse* response,
                google::protobuf::Closure* done),
               (override));
 };
@@ -138,6 +150,8 @@ class MockMDSServer {
     ON_CALL(service_, LeaveCacheGroup(_, _, _, _)).WillByDefault(Unexpected());
     ON_CALL(service_, Heartbeat(_, _, _, _)).WillByDefault(Unexpected());
     ON_CALL(service_, ListMembers(_, _, _, _)).WillByDefault(Unexpected());
+    ON_CALL(service_, Lookup(_, _, _, _)).WillByDefault(Unexpected());
+    ON_CALL(service_, ReadDir(_, _, _, _)).WillByDefault(Unexpected());
     ServeMDSList({});
   }
 

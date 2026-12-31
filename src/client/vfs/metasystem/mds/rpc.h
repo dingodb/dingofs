@@ -16,7 +16,6 @@
 #define DINGOFS_SRC_CLIENT_VFS_META_MDS_RPC_H_
 
 #include <atomic>
-#include "common/helper.h"
 #include <cstdint>
 #include <memory>
 #include <sstream>
@@ -30,6 +29,7 @@
 #include "brpc/errno.pb.h"
 #include "bthread/bthread.h"
 #include "butil/endpoint.h"
+#include "common/helper.h"
 #include "common/options/client.h"
 #include "common/status.h"
 #include "dingofs/error.pb.h"
@@ -62,7 +62,8 @@ inline bool IsInvalidEndpoint(const EndPoint& endpoint) {
 
 inline uint32_t CalWaitTimeUs(int retry) {
   // exponential backoff
-  return ::dingofs::Helper::GenerateRealRandomInteger(50000, 100000) * (1 << retry);
+  return ::dingofs::Helper::GenerateRealRandomInteger(50000, 100000) *
+         (1 << retry);
 }
 
 inline bool IsRetry(int& retry, int max_retry) {
