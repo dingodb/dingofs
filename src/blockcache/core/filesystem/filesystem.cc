@@ -395,6 +395,12 @@ Future<Status> FileSystem::Rename(std::string from, std::string to) {
   co_return Status::OK();
 }
 
+Future<Status> FileSystem::MakeDir(std::string path, uint32_t mode) {
+  const int rc = co_await Mkdir(std::move(path), mode);
+  co_return (rc == 0 || rc == -EEXIST) ? Status::OK()
+                                       : ToStatus(-rc, "make directory");
+}
+
 Future<Status> FileSystem::MakeDirs(std::string path, uint32_t mode) {
   int rc = co_await Mkdir(path, mode);
   if (rc == 0 || rc == -EEXIST) {

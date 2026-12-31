@@ -16,6 +16,7 @@
 
 #include "blockcache/store/health.h"
 
+#include <butil/logging.h>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 
@@ -61,7 +62,8 @@ HealthChecker::~HealthChecker() {
   std::free(read_buffer_);
 }
 
-Future<> HealthChecker::Start() {
+Future<> HealthChecker::Start(RecoverFunc on_recover) {
+  on_recover_ = std::move(on_recover);
   LOG(INFO) << "HealthChecker is starting...";
 
   running_ = true;
@@ -99,36 +101,48 @@ Future<> HealthChecker::PeriodicCheckDisk() {
       break;
     }
 
-    if (!co_await CheckLockFile()) {
-      health_state_.TransitionToDown();
+    const uint64_t epoch = down_epoch_;
+    const LockProbe probe = co_await ProbeLockFile();
+    if (probe == LockProbe::kMissing) continue;
+    if (probe == LockProbe::kError) {
+      AdvanceAndNotify();
       continue;
     }
-
-    if (co_await CheckDisk()) {
-      health_state_.OnSuccess(1);
-    } else {
-      health_state_.OnError(1);
-    }
-
-    health_state_.Advance(TimestampSec());
+    if (epoch != down_epoch_) continue;
+    const bool ok = co_await CheckDisk();
+    if (epoch != down_epoch_) continue;
+    ok ? health_state_.OnSuccess(1) : health_state_.OnError(1);
+    AdvanceAndNotify();
   }
 }
 
-Future<bool> HealthChecker::CheckLockFile() const {
-  const StatusOr<FileStat> stat =
-      co_await FileSystem::StatPath(layout_.LockPath());
-  const Status& status = stat.status();
-  if (status.ok()) {
-    co_return true;
-  } else if (status.IsNotExist()) {
-    LOG_FIRST_N(ERROR, 1) << "Fail to stat lock file=`" << layout_.LockPath()
-                          << "' which is missing, mark disk down";
-    co_return false;
+void HealthChecker::AdvanceAndNotify() {
+  const auto prev = state();
+  health_state_.Advance(TimestampSec());
+  if (prev != DiskHealth::kNormal && IsNormal()) {
+    LOG(INFO) << "Disk recovered: " << layout_.LockPath();
+    if (on_recover_) on_recover_();
   }
+}
 
-  LOG(WARNING) << "Fail to stat lock file=`" << layout_.LockPath()
-               << "', skip this check: " << status.ToString();
-  co_return true;
+void HealthChecker::MarkDown(const char* reason) {
+  LOG_IF(ERROR, state() != DiskHealth::kDown)
+      << "Disk down: " << layout_.LockPath() << ": " << reason;
+  ++down_epoch_;
+  health_state_.TransitionToDown(TimestampSec());
+}
+
+Future<LockProbe> HealthChecker::ProbeLockFile() {
+  const auto stat = co_await FileSystem::StatPath(layout_.LockPath());
+  if (stat.ok()) co_return LockProbe::kPresent;
+  if (stat.status().IsNotExist()) {
+    MarkDown("lock file missing");
+    co_return LockProbe::kMissing;
+  }
+  LOG_EVERY_SECOND(WARNING) << "Cannot stat " << layout_.LockPath() << ": "
+                            << stat.status().ToString();
+  IoError();
+  co_return LockProbe::kError;
 }
 
 Future<bool> HealthChecker::CheckDisk() const {
@@ -152,7 +166,7 @@ Future<bool> HealthChecker::CheckDisk() const {
 }
 
 Future<bool> HealthChecker::WriteProbeFile(std::string path) const {
-  if (!(co_await FileSystem::MakeDirs(layout_.ProbeDir())).ok()) {
+  if (!(co_await FileSystem::MakeDir(layout_.ProbeDir())).ok()) {
     co_return false;
   }
 

@@ -38,7 +38,8 @@ class DiskCacheGroup final : public CacheStore {
   DiskCacheGroup(const DiskCacheGroup&) = delete;
   DiskCacheGroup& operator=(const DiskCacheGroup&) = delete;
 
-  Future<Status> Start(UploadFunc uploader) override;
+  Future<Status> Start(UploadFunc uploader,
+                       RecoverFunc on_recover = {}) override;
   Future<> Shutdown() override;
 
   Future<Status> Stage(BlockHandle handle, BufferViews block) override;

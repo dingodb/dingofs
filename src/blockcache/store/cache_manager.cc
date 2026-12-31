@@ -76,6 +76,7 @@ Future<> CacheManager::Shutdown() {
 
 void CacheManager::Insert(BlockHandle handle, uint32_t atime, bool staged) {
   auto [it, inserted] = entries_.try_emplace(handle);
+  if (!inserted && it->second.staged && !staged) return;
   if (!inserted) {
     EraseEntry(it);
     it = entries_.try_emplace(handle).first;
@@ -124,7 +125,7 @@ std::optional<CacheManager::Entry> CacheManager::Touch(BlockHandle handle) {
 
 void CacheManager::EraseCache(BlockHandle handle) {
   auto it = entries_.find(handle);
-  if (it != entries_.end()) {
+  if (it != entries_.end() && !it->second.staged) {
     EraseEntry(it);
   }
 }
@@ -132,9 +133,9 @@ void CacheManager::EraseCache(BlockHandle handle) {
 void CacheManager::EraseStage(BlockHandle handle) {
   auto it = entries_.find(handle);
   if (it != entries_.end() && it->second.staged) {
+    policy_->OnInsert(&it->second);
     it->second.staged = false;
     staged_blocks_--;
-    policy_->OnInsert(&it->second);
   }
 }
 

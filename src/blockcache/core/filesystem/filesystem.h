@@ -193,6 +193,7 @@ class FileSystem {
   static Future<Status> Unlink(std::string path);
   static Future<Status> Link(std::string from, std::string to);
   static Future<Status> Rename(std::string from, std::string to);
+  static Future<Status> MakeDir(std::string path, uint32_t mode = 0755);
   static Future<Status> MakeDirs(std::string path, uint32_t mode = 0755);
   static Future<StatusOr<FileStat>> StatPath(std::string path);
 

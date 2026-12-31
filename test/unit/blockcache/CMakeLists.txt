@@ -17,6 +17,7 @@ add_subdirectory(common)
 add_subdirectory(core)
 add_subdirectory(fs)
 add_subdirectory(runtime)
+add_subdirectory(store)
 add_subdirectory(infiniband)
 add_subdirectory(utils)
 
@@ -33,6 +34,7 @@ target_link_libraries(test_blockcache
   $<TARGET_OBJECTS:test_blockcache_base>
   $<TARGET_OBJECTS:test_blockcache_common>
   $<TARGET_OBJECTS:test_blockcache_core>
+  $<TARGET_OBJECTS:test_blockcache_store>
   $<TARGET_OBJECTS:test_blockcache_infiniband>
   $<TARGET_OBJECTS:test_blockcache_utils>
 

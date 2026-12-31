@@ -38,29 +38,47 @@ class Uploader final {
 
   void Enqueue(BlockHandle handle);
 
+  void WakeRetry();
+
  private:
   static constexpr uint32_t kIdleSleepMs = 100;
 
-  struct UploadingBlock {
+  static constexpr uint64_t kMinRetryDelayMs = 100;
+  static constexpr uint32_t kErrorLogRetryThreshold = 5;
+
+  struct PendingBlock {
     BlockHandle handle;
+    bool uploaded = false;
+    uint32_t retry_count = 0;
+  };
+  struct RetryEntry {
+    PendingBlock item;
+    uint64_t ready_at_ns = 0;
+    uint64_t op_epoch = 0;
+    bool wake_on_disk_recover = false;
+  };
+  struct UploadingBlock {
+    PendingBlock item;
     Gate::Holder holder;
   };
 
   Future<> Worker();
   Future<> UploadOne(UploadingBlock block);
-  Future<Status> SendToStorage(BlockHandle handle);
-  Future<> RetryLater(UploadingBlock block);
-
-  static bool IsGone(const Status& status) {
-    return status.IsNotFound() || status.IsNotExist();
-  }
+  void DrainRetryQueueIfDue();
+  void ScheduleRetry(PendingBlock item, uint64_t op_epoch,
+                     bool wake_on_disk_recover);
 
   bool running_ = false;
   CacheStore* store_;
   ObjectStorage* storage_;
   unsigned inflight_;
   const unsigned max_inflight_;
-  std::deque<BlockHandle> queue_;
+  std::deque<PendingBlock> queue_;
+  std::deque<RetryEntry> retry_queue_;
+  uint64_t wake_epoch_ = 0;
+  uint64_t last_drained_epoch_ = 0;
+  uint64_t next_time_drain_ns_ = 0;
+  uint64_t min_ready_at_ns_ = UINT64_MAX;
   Gate gate_;
 };
 
